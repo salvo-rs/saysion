@@ -660,7 +660,7 @@ pub use sqlite::SqlxSqliteStore;
 #[allow(missing_docs)]
 mod mysql {
     use super::*;
-    use sqlx::{MySqlPool, Row};
+    use sqlx::{MySqlPool, Row, ValueRef};
 
     use crate::{Result, Session, SessionStore, async_trait};
 
@@ -684,13 +684,13 @@ mod mysql {
             let name: &[u8] = row.try_get("Key_name")?;
             let sequence: u64 = row.try_get("Seq_in_index")?;
             let column: Option<&[u8]> = row.try_get("Column_name")?;
-            let prefix: Option<u64> = row.try_get("Sub_part")?;
+            let full_column = row.try_get_raw("Sub_part")?.is_null();
             let order: Option<&[u8]> = row.try_get("Collation")?;
             let kind: &[u8] = row.try_get("Index_type")?;
             // MySQL calls this Visible; MariaDB calls its inverse Ignored.
             let visible =
                 metadata_flag(row, "Visible", b"YES")? && metadata_flag(row, "Ignored", b"NO")?;
-            let usable = visible && kind == b"BTREE" && prefix.is_none() && order == Some(b"A");
+            let usable = visible && kind == b"BTREE" && full_column && order == Some(b"A");
             indexes
                 .entry(name)
                 .or_default()
