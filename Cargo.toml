@@ -34,6 +34,8 @@ tracing = "0.1"
 # Security floors for shared transitive dependencies. Keep these constraints in
 # the published manifest: this library intentionally does not track Cargo.lock.
 # See docs/dependency-security.md for advisories and feature applicability.
+rsa = { version = "0.10.0", default-features = false, optional = true }
+libsqlite3-sys = { version = ">=0.39.0, <0.41.0", default-features = false, optional = true }
 event-listener = { version = "5.4.2", default-features = false }
 ctutils = { version = "0.4.4", default-features = false, optional = true }
 rustls = { version = "0.23.46", default-features = false, optional = true }
@@ -44,16 +46,16 @@ tokio = { version = "1.53.3", default-features = false, optional = true }
 # Optional backends
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"], optional = true }
 mongodb = { version = "3", optional = true }
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio"], optional = true }
 
 [features]
 default = []
 redis = ["dep:redis", "dep:tokio"]
 mongodb = ["dep:mongodb", "dep:tokio", "dep:ctutils", "dep:rustls", "dep:rustls-webpki", "dep:webpki-roots"]
 sqlx = ["dep:sqlx", "dep:tokio"]
-sqlx-postgres = ["sqlx", "sqlx/postgres", "sqlx/runtime-tokio-rustls", "dep:rustls", "dep:rustls-webpki", "dep:webpki-roots"]
-sqlx-sqlite = ["sqlx", "sqlx/sqlite"]
-sqlx-mysql = ["sqlx", "sqlx/mysql", "sqlx/runtime-tokio-rustls", "dep:rustls", "dep:rustls-webpki", "dep:webpki-roots"]
+sqlx-postgres = ["sqlx", "sqlx/postgres", "sqlx/tls-rustls-ring-webpki", "dep:rustls", "dep:rustls-webpki", "dep:webpki-roots"]
+sqlx-sqlite = ["sqlx", "sqlx/sqlite", "dep:libsqlite3-sys"]
+sqlx-mysql = ["sqlx", "sqlx/mysql-rsa", "dep:rsa", "sqlx/tls-rustls-ring-webpki", "dep:rustls", "dep:rustls-webpki", "dep:webpki-roots"]
 
 [package.metadata.docs.rs]
 all-features = true
