@@ -1,6 +1,6 @@
 # Saysion 会话存储
 
-> 本指南适用于 **saysion 0.4.1**，要求 **Rust 1.95 或更新版本**。
+> 本指南适用于 **saysion 0.4.2**，要求 **Rust 1.95 或更新版本**。
 > 请使用下面的 crates.io 依赖。
 > 变更和迁移说明见 [迁移指南](../migration-0.4.md)。
 
@@ -163,7 +163,7 @@ saysion = { version = "0.4", features = ["sqlx-postgres"] }
 
 三种 SQLx store API 完全一致,均使用 `sqlx::Pool` 进行连接池管理。
 
-从 saysion 0.4.x 升级时，如果应用向 `new` 传入连接池，请将应用的 SQLx
+从 saysion 0.4.0 或 0.4.1 升级时，如果应用向 `new` 传入连接池，请将应用的 SQLx
 依赖一并升级到 0.9.1 或更高的 0.9 版本。使用 `from_url` 的应用可以沿用原有
 调用，数据库表结构和已保存的会话也可继续使用。表名字面量仍可直接传给
 `with_table("app.sessions")`。对于运行时配置的表名，请先核对应用允许的表名，

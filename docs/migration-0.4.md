@@ -1,7 +1,7 @@
 # Migrating from 0.2 to 0.4
 
 These notes describe the **0.4 series**, including the changes first shipped in
-0.4.0 and the 0.4.1 corrections. Install with Rust **1.95 or newer**:
+0.4.0 and the updates through 0.4.2. Install with Rust **1.95 or newer**.
 
 ```toml
 [dependencies]
@@ -11,6 +11,17 @@ saysion = { version = "0.4" }
 Add the needed backend feature, such as `features = ["redis"]`.
 The crates.io dependency `saysion = "0.2"` does not provide `SignedCookieStore`,
 `SessionConflict`, or these persistence guarantees.
+
+## Updating from 0.4.1 to 0.4.2
+
+Applications passing a pool to a SQL store's `new` constructor must upgrade
+their SQLx dependency to 0.9.1 or a later 0.9 release. Calls to `from_url`
+and literal table names work as before. For a dynamic `with_table` name,
+validate the identifier against the application's allowed tables, then pass
+`sqlx::AssertSqlSafe(name)`. Existing tables and stored sessions carry over.
+
+The SQLite backend now requires a patched bundled SQLite. See the
+[dependency security policy](dependency-security.md).
 
 ## Updating from 0.4.0 to 0.4.1
 

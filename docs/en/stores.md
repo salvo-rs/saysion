@@ -1,6 +1,6 @@
 # Saysion Session Stores
 
-> This guide describes **saysion 0.4.1**, requiring **Rust 1.95 or newer**.
+> This guide describes **saysion 0.4.2**, requiring **Rust 1.95 or newer**.
 > Use the crates.io dependency below. See the [migration guide](../migration-0.4.md).
 
 Saysion ships with several pluggable session stores. Most are gated
@@ -199,7 +199,7 @@ saysion = { version = "0.4", features = ["sqlx-postgres"] }
 All three SQLx stores share the same API and use a `sqlx::Pool` for
 connection pooling.
 
-When upgrading from saysion 0.4.x, update the application's SQLx dependency
+When upgrading from saysion 0.4.0 or 0.4.1, update the application's SQLx dependency
 to 0.9.1 or newer in the 0.9 series if you pass a pool to `new`. Applications
 using `from_url` can keep the same call. The schema and stored sessions carry
 over. Literal table names work with `with_table("app.sessions")`. For a

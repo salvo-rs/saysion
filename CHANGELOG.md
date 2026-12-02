@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 — 2026-12-02
 
 - SQL stores use SQLx 0.9.1. Applications passing a pool to `new` must use
   a SQLx 0.9 pool. Literal names still work with `with_table`; pass validated
@@ -9,6 +9,13 @@
 - SQLite builds require patched `libsqlite3-sys >=0.39.0`. MySQL retains
   non-TLS RSA authentication with `rsa >=0.10.0`. Both floors apply to
   downstream users. The dependency audit now runs without advisory exceptions.
+- SQL migrations reuse compatible cleanup indexes across different spellings
+  of the same table name. PostgreSQL, SQLite, and MySQL preserve existing
+  indexes and create a cleanup index when the available ones are unsuitable.
+- All three SQL stores now share the same guarded save completion logic,
+  including cleanup when session destruction races with a write.
+
+See the [0.4.2 upgrade notes](docs/migration-0.4.md#updating-from-041-to-042).
 
 ## 0.4.1 — 2026-11-17
 
