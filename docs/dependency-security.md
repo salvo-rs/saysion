@@ -27,7 +27,7 @@ and must be reviewed separately; it does not suppress other RSA advisories.
 
 ## Open SQLite advisory
 
-As of **2026-11-16**, the optional `sqlx-sqlite` backend resolves
+As of **2026-12-02**, the optional `sqlx-sqlite` backend resolves
 `sqlx-sqlite 0.8.6` and its bundled `libsqlite3-sys 0.30.1`.
 [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html)
 affects that bundled SQLite source. `cargo audit --deny warnings` currently fails
@@ -42,10 +42,14 @@ database/WAL pairs. Applications that must accept such files should not enable
 this backend until their actual SQLite implementation is patched.
 
 The patched binding range is `libsqlite3-sys >=0.39.0`, bundling SQLite 3.54+.
-The latest published SQLx SQLite driver reviewed here, **0.9.0**, still requires
-`libsqlite3-sys >=0.30.1, <0.38.0`; upgrading SQLx to 0.9.0 alone therefore does
-not resolve the advisory. A root-only `[patch.crates-io]` or an updated ignored
-lockfile would also not protect consumers of the published saysion package.
+The latest 0.8 driver, 0.8.6, requires `libsqlite3-sys ^0.30.1`. SQLx 0.9.1
+accepts `>=0.30.1, <0.41.0`, which includes both patched and affected releases.
+A migration to 0.9.1 would need a compatible binding floor in the published
+manifest. It would also change the pool types accepted by the SQLite, MySQL,
+and PostgreSQL store constructors. Applications that pass an existing SQLx 0.8
+pool would need to migrate that pool. See the published driver manifests for
+[0.8.6](https://docs.rs/crate/sqlx-sqlite/0.8.6) and
+[0.9.1](https://docs.rs/crate/sqlx-sqlite/0.9.1).
 
 An installation linking a system SQLite must verify the library actually used
 is patched (SQLite 3.54 or newer), including the downstream build configuration
@@ -53,9 +57,9 @@ and any unified `bundled` features. The RustSec advisory distinguishes that
 system-library exposure from the crate's bundled copy. Do not silence the audit
 solely because a system library is installed somewhere on the host.
 
-Track a published compatible SQLx/binding release, or a reviewed upstream change
-that can be distributed to library consumers, before claiming this item fixed.
-Re-run the full audit and SQLite lifecycle tests when changing the dependency.
+While saysion supports SQLx 0.8 pools, track a compatible driver backport.
+For a SQLx migration, verify the resolved binding, run the full audit and the
+SQL backend lifecycle tests, and document the change for pool-owning callers.
 
 ## Scoped RSA advisory exception
 
