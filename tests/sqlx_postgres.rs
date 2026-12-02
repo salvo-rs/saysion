@@ -200,3 +200,80 @@ async fn pg_failed_migration_rolls_back_and_releases_coordination() {
         .unwrap();
     pool.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; exercised by the backend CI job"]
+async fn pg_equivalent_table_names_reuse_the_expiry_index() {
+    let store = fresh_store().await;
+    let (schema,): (String,) = sqlx::query_as("SELECT current_schema()")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    let qualified = format!("\"{}\".\"{}\"", schema.replace('"', "\"\""), store.table);
+    SqlxPostgresStore::new(store.pool.clone())
+        .with_table(AssertSqlSafe(qualified.as_str()))
+        .migrate()
+        .await
+        .unwrap();
+    let (indexes,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM pg_index AS i JOIN pg_class AS c ON c.oid = i.indexrelid \
+         WHERE i.indrelid = to_regclass($1) AND c.relname LIKE 'saysion_expiry_%'",
+    )
+    .bind(&store.table)
+    .fetch_one(&store.pool)
+    .await
+    .unwrap();
+    assert_eq!(indexes, 1);
+    store.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; exercised by the backend CI job"]
+async fn pg_reuses_indexes_with_compatible_cleanup_keys() {
+    let pool = sqlx::PgPool::connect(&url()).await.unwrap();
+    for (definition, expected) in [
+        ("(expires, id)", 1),
+        (
+            "(expires, id) INCLUDE (session) WHERE expires IS NOT NULL",
+            1,
+        ),
+        ("(expires DESC, id DESC)", 1),
+        ("(expires, id) WHERE expires > 100", 2),
+        ("(expires) INCLUDE (id)", 2),
+        ("(expires, id DESC)", 2),
+        (r#"(expires, id COLLATE "C")"#, 2),
+        ("(expires, id text_pattern_ops)", 2),
+    ] {
+        let table = format!("saysion_keys_{:016x}", rand::random::<u64>());
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TABLE {table} (id TEXT PRIMARY KEY NOT NULL, expires BIGINT, session TEXT NOT NULL)"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE INDEX user_{table} ON {table} {definition}"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let store = SqlxPostgresStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
+        store.migrate().await.unwrap();
+        let (indexes,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM pg_index WHERE indrelid=to_regclass($1) AND NOT indisprimary",
+        )
+        .bind(&table)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            indexes, expected,
+            "cleanup index compatibility for {definition}"
+        );
+    }
+    pool.close().await;
+}

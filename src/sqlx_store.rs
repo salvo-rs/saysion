@@ -146,14 +146,38 @@ mod pg {
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&mut *transaction)
                 .await?;
-            let sql = format!(
-                "CREATE INDEX IF NOT EXISTS {} ON {} (expires, id) WHERE expires IS NOT NULL",
-                expiry_index_name(&self.table),
-                self.table
-            );
-            sqlx::query(AssertSqlSafe(sql))
-                .execute(&mut *transaction)
-                .await?;
+            // A B-tree can supply the cleanup order in either scan direction.
+            // Its key options are 0 for ASC NULLS LAST and 3 for DESC NULLS FIRST.
+            let (indexed,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM pg_index AS i \
+                 JOIN pg_class AS c ON c.oid = i.indexrelid \
+                 JOIN pg_am AS a ON a.oid = c.relam \
+                 JOIN pg_attribute AS expiry ON expiry.attrelid = i.indrelid AND expiry.attnum = i.indkey[0] \
+                 JOIN pg_attribute AS id ON id.attrelid = i.indrelid AND id.attnum = i.indkey[1] \
+                 JOIN pg_opclass AS expiry_ops ON expiry_ops.oid = i.indclass[0] \
+                 JOIN pg_opclass AS id_ops ON id_ops.oid = i.indclass[1] \
+                 WHERE i.indrelid = to_regclass($1) AND i.indisvalid AND i.indisready \
+                 AND a.amname = 'btree' AND i.indnkeyatts = 2 \
+                 AND expiry.attname = 'expires' AND id.attname = 'id' \
+                 AND i.indcollation[0] = expiry.attcollation AND i.indcollation[1] = id.attcollation \
+                 AND expiry_ops.opcdefault AND id_ops.opcdefault \
+                 AND i.indoption[0] IN (0, 3) AND i.indoption[0] = i.indoption[1] \
+                 AND (i.indpred IS NULL OR \
+                      pg_get_expr(i.indpred, i.indrelid) = '(expires IS NOT NULL)'))",
+            )
+            .bind(&self.table)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !indexed {
+                let sql = format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {} (expires, id) WHERE expires IS NOT NULL",
+                    expiry_index_name(&self.table),
+                    self.table
+                );
+                sqlx::query(AssertSqlSafe(sql))
+                    .execute(&mut *transaction)
+                    .await?;
+            }
             transaction.commit().await?;
             Ok(())
         }
@@ -352,6 +376,169 @@ mod sqlite {
         (index, table)
     }
 
+    fn unquote_identifier(identifier: &str) -> String {
+        for quote in ['"', '\'', '`'] {
+            if let Some(inner) = identifier
+                .strip_prefix(quote)
+                .and_then(|value| value.strip_suffix(quote))
+            {
+                return inner.replace(&format!("{quote}{quote}"), &quote.to_string());
+            }
+        }
+        identifier
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(identifier)
+            .to_owned()
+    }
+
+    // sqlite_schema retains comments and quoted identifiers in CREATE INDEX.
+    // Neither can introduce a WHERE clause, even if it contains that text.
+    fn index_tokens(mut sql: &str) -> impl Iterator<Item = &str> {
+        std::iter::from_fn(move || {
+            loop {
+                sql = sql.trim_ascii_start();
+                if sql.starts_with("--") {
+                    sql = sql.split_once('\n').map_or("", |(_, tail)| tail);
+                    continue;
+                }
+                if let Some(comment) = sql.strip_prefix("/*") {
+                    sql = comment.split_once("*/").map_or("", |(_, tail)| tail);
+                    continue;
+                }
+                let mut chars = sql.char_indices().peekable();
+                let (_, first) = chars.next()?;
+                let word = |ch: char| {
+                    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$') || !ch.is_ascii()
+                };
+                match first {
+                    '"' | '\'' | '`' | '[' => {
+                        let end = if first == '[' { ']' } else { first };
+                        while let Some((_, ch)) = chars.next() {
+                            if ch == end
+                                && (end == ']' || chars.next_if(|&(_, next)| next == end).is_none())
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    ch if word(ch) => while chars.next_if(|&(_, next)| word(next)).is_some() {},
+                    _ => {}
+                }
+                let (token, rest) = sql.split_at(chars.peek().map_or(sql.len(), |&(i, _)| i));
+                sql = rest;
+                return Some(token);
+            }
+        })
+    }
+
+    fn has_expiry_predicate(definition: &str) -> bool {
+        let mut tokens = index_tokens(definition).peekable();
+        if !tokens.any(|token| token.eq_ignore_ascii_case("WHERE")) {
+            return false;
+        }
+        let mut groups = 0;
+        while tokens.next_if_eq(&"(").is_some() {
+            groups += 1;
+        }
+        // Grouping may enclose the complete predicate, but expires IS (NOT NULL)
+        // tests for NULL instead. Quoted column names are also valid.
+        let expiry = tokens.next().is_some_and(|token| {
+            ["expires", "\"expires\"", "`expires`", "[expires]"]
+                .iter()
+                .any(|spelling| token.eq_ignore_ascii_case(spelling))
+        });
+        expiry
+            && ["IS", "NOT", "NULL"].into_iter().all(|expected| {
+                tokens
+                    .next()
+                    .is_some_and(|token| token.eq_ignore_ascii_case(expected))
+            })
+            && (0..groups).all(|_| tokens.next() == Some(")"))
+            && tokens.next().is_none()
+    }
+
+    async fn has_expiry_index(
+        connection: &mut sqlx::SqliteConnection,
+        table: &str,
+    ) -> Result<bool> {
+        let (index, table) = index_target(table);
+        let requested_schema = index
+            .rsplit_once('.')
+            .map(|(schema, _)| unquote_identifier(schema));
+        let requested_table = unquote_identifier(table.trim());
+        let mut databases: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+            .fetch_all(&mut *connection)
+            .await?;
+        // SQLite resolves an unqualified name in temp, main, then attachment
+        // order. Read metadata from that actual schema, not a raw SQL spelling.
+        databases.sort_by_key(
+            |(sequence, name, _)| {
+                if name == "temp" { -1 } else { *sequence }
+            },
+        );
+        for (_, schema, _) in databases {
+            if requested_schema
+                .as_deref()
+                .is_some_and(|requested| !schema.eq_ignore_ascii_case(requested))
+            {
+                continue;
+            }
+            let schema_sql = format!("\"{}\"", schema.replace('"', "\"\""));
+            let relation: Option<(String,)> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT name FROM {schema_sql}.sqlite_master \
+                 WHERE type = 'table' AND name = ? COLLATE NOCASE"
+            )))
+            .bind(&requested_table)
+            .fetch_optional(&mut *connection)
+            .await?;
+            let Some((name,)) = relation else { continue };
+            let indexes: Vec<(String, i64)> =
+                sqlx::query_as("SELECT name, partial FROM pragma_index_list(?, ?)")
+                    .bind(&name)
+                    .bind(&schema)
+                    .fetch_all(&mut *connection)
+                    .await?;
+            for (name, partial) in indexes {
+                let columns: Vec<(Option<String>, i64, String)> = sqlx::query_as(
+                    "SELECT name, \"desc\", coll FROM pragma_index_xinfo(?, ?) \
+                     WHERE key = 1 ORDER BY seqno",
+                )
+                .bind(&name)
+                .bind(&schema)
+                .fetch_all(&mut *connection)
+                .await?;
+                if columns.len() != 2
+                    || columns.iter().zip(["expires", "id"]).any(
+                        |((name, descending, collation), expected)| {
+                            !name
+                                .as_deref()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+                                || *descending != 0
+                                || !collation.eq_ignore_ascii_case("BINARY")
+                        },
+                    )
+                {
+                    continue;
+                }
+                if partial == 0 {
+                    return Ok(true);
+                }
+                let (definition,): (String,) = sqlx::query_as(AssertSqlSafe(format!(
+                    "SELECT sql FROM {schema_sql}.sqlite_master WHERE name = ? AND type = 'index'"
+                )))
+                .bind(&name)
+                .fetch_one(&mut *connection)
+                .await?;
+                if has_expiry_predicate(&definition) {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        Ok(false)
+    }
+
     /// SQLite-backed session store.
     #[derive(Clone, Debug)]
     pub struct SqlxSqliteStore {
@@ -381,6 +568,7 @@ mod sqlite {
         }
 
         pub async fn migrate(&self) -> Result {
+            let mut connection = self.pool.acquire().await?;
             let sql = format!(
                 "CREATE TABLE IF NOT EXISTS {table} (\
                     id TEXT PRIMARY KEY NOT NULL, \
@@ -389,12 +577,19 @@ mod sqlite {
                 )",
                 table = self.table
             );
-            sqlx::query(AssertSqlSafe(sql)).execute(&self.pool).await?;
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut *connection)
+                .await?;
+            if has_expiry_index(&mut connection, &self.table).await? {
+                return Ok(());
+            }
             let (index, table) = index_target(&self.table);
             let sql = format!(
                 "CREATE INDEX IF NOT EXISTS {index} ON {table} (expires, id) WHERE expires IS NOT NULL"
             );
-            sqlx::query(AssertSqlSafe(sql)).execute(&self.pool).await?;
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut *connection)
+                .await?;
             Ok(())
         }
 
@@ -546,9 +741,60 @@ pub use sqlite::SqlxSqliteStore;
 #[allow(missing_docs)]
 mod mysql {
     use super::*;
-    use sqlx::{MySqlPool, Row};
+    use sqlx::{MySqlPool, Row, ValueRef};
 
     use crate::{Result, Session, SessionStore, async_trait};
+
+    fn metadata_flag(row: &sqlx::mysql::MySqlRow, name: &str, enabled: &[u8]) -> Result<bool> {
+        match row.try_get::<&[u8], _>(name) {
+            Ok(value) => Ok(value == enabled),
+            Err(sqlx::Error::ColumnNotFound(_)) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn has_expiry_index(connection: &mut sqlx::MySqlConnection, table: &str) -> Result<bool> {
+        let rows = sqlx::query(AssertSqlSafe(format!("SHOW INDEX FROM {table}")))
+            .fetch_all(connection)
+            .await?;
+        let mut indexes =
+            std::collections::HashMap::<&[u8], Vec<(u64, Option<&[u8]>, bool)>>::new();
+        // SHOW INDEX can label text fields (notably Index_type) as VARBINARY
+        // on MySQL 8. Compare their wire bytes for both text and binary collations.
+        for row in &rows {
+            let name: &[u8] = row.try_get("Key_name")?;
+            let sequence: u64 = row.try_get("Seq_in_index")?;
+            let column: Option<&[u8]> = row.try_get("Column_name")?;
+            let full_column = row.try_get_raw("Sub_part")?.is_null();
+            let order: Option<&[u8]> = row.try_get("Collation")?;
+            let kind: &[u8] = row.try_get("Index_type")?;
+            // MySQL calls this Visible; MariaDB calls its inverse Ignored.
+            let visible =
+                metadata_flag(row, "Visible", b"YES")? && metadata_flag(row, "Ignored", b"NO")?;
+            let usable = visible && kind == b"BTREE" && full_column && order == Some(b"A");
+            indexes
+                .entry(name)
+                .or_default()
+                .push((sequence, column, usable));
+        }
+        for columns in indexes.values_mut() {
+            columns.sort_by_key(|(sequence, _, _)| *sequence);
+            if columns.len() == 2
+                && columns
+                    .iter()
+                    .zip([b"expires".as_slice(), b"id"])
+                    .enumerate()
+                    .all(|(position, ((sequence, name, usable), expected))| {
+                        *sequence == position as u64 + 1
+                            && *usable
+                            && name.is_some_and(|name| name.eq_ignore_ascii_case(expected))
+                    })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 
     // MySQL TEXT is byte-limited. Reject before dispatch even when the server's
     // SQL mode would otherwise truncate the value and return only a warning.
@@ -702,6 +948,9 @@ mod mysql {
                     .is_some_and(|name| name.starts_with("utf8mb4_")),
                 "MySQL session column must use utf8mb4; migrate the existing column explicitly before using this store"
             );
+            if has_expiry_index(&mut connection, &self.table).await? {
+                return Ok(());
+            }
             let sql = format!(
                 "CREATE INDEX {} ON {} (expires, id)",
                 expiry_index_name(&self.table),
