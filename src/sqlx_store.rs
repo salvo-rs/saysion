@@ -99,7 +99,19 @@ mod pg {
         }
 
         /// Create the sessions table if it does not yet exist.
+        ///
+        /// Concurrent migrations in the same database are serialized through a
+        /// transaction-scoped advisory lock, including table and index creation.
         pub async fn migrate(&self) -> Result {
+            let mut transaction = self.pool.begin().await?;
+            // Use one database-local lock for all saysion DDL. This also covers
+            // differently quoted or schema-qualified names for the same table,
+            // including a relation that does not exist yet. IF NOT EXISTS alone
+            // does not serialize PostgreSQL's system-catalog inserts.
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(0x7361_7973_696f_6e01_i64)
+                .execute(&mut *transaction)
+                .await?;
             let sql = format!(
                 "CREATE TABLE IF NOT EXISTS {table} (\
                     id TEXT PRIMARY KEY NOT NULL, \
@@ -108,7 +120,7 @@ mod pg {
                 )",
                 table = self.table
             );
-            sqlx::query(&sql).execute(&self.pool).await?;
+            sqlx::query(&sql).execute(&mut *transaction).await?;
             let (indexed,): (bool,) = sqlx::query_as(
                 "SELECT EXISTS (SELECT 1 FROM pg_index AS i \
                  JOIN pg_class AS c ON c.oid = i.indexrelid \
@@ -121,17 +133,17 @@ mod pg {
                       pg_get_expr(i.indpred, i.indrelid) = '(expires IS NOT NULL)'))",
             )
             .bind(&self.table)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *transaction)
             .await?;
-            if indexed {
-                return Ok(());
+            if !indexed {
+                let sql = format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {} (expires, id) WHERE expires IS NOT NULL",
+                    expiry_index_name(&self.table),
+                    self.table
+                );
+                sqlx::query(&sql).execute(&mut *transaction).await?;
             }
-            let sql = format!(
-                "CREATE INDEX IF NOT EXISTS {} ON {} (expires, id) WHERE expires IS NOT NULL",
-                expiry_index_name(&self.table),
-                self.table
-            );
-            sqlx::query(&sql).execute(&self.pool).await?;
+            transaction.commit().await?;
             Ok(())
         }
 
@@ -196,9 +208,8 @@ mod pg {
             let id = session.id().to_string();
             let attempt = session.persistence_attempt()?;
             let origin = attempt.origin.clone();
-            let (snapshot, revision) = session.persistence_snapshot();
-            let json = serde_json::to_string(&snapshot)?;
-            let expires = expiry_unix(&snapshot);
+            let (json, revision) = session.serialize_json()?;
+            let expires = expiry_unix(&session);
             let mut write = session.begin_backend_write(&origin, true).await?;
             if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                 let mut tx = self.pool.begin().await?;
@@ -559,9 +570,8 @@ mod sqlite {
             let id = session.id().to_string();
             let attempt = session.persistence_attempt()?;
             let origin = attempt.origin.clone();
-            let (snapshot, revision) = session.persistence_snapshot();
-            let json = serde_json::to_string(&snapshot)?;
-            let expires = expiry_unix(&snapshot);
+            let (json, revision) = session.serialize_json()?;
+            let expires = expiry_unix(&session);
             let mut write = session.begin_backend_write(&origin, true).await?;
             if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                 let mut tx = self.pool.begin().await?;
@@ -654,32 +664,33 @@ mod mysql {
 
     use crate::{Result, Session, SessionStore, async_trait};
 
-    fn metadata_flag(row: &sqlx::mysql::MySqlRow, name: &str, enabled: &str) -> Result<bool> {
-        match row.try_get::<String, _>(name) {
+    fn metadata_flag(row: &sqlx::mysql::MySqlRow, name: &str, enabled: &[u8]) -> Result<bool> {
+        match row.try_get::<&[u8], _>(name) {
             Ok(value) => Ok(value == enabled),
             Err(sqlx::Error::ColumnNotFound(_)) => Ok(true),
             Err(error) => Err(error.into()),
         }
     }
 
-    async fn has_expiry_index(pool: &MySqlPool, table: &str) -> Result<bool> {
+    async fn has_expiry_index(connection: &mut sqlx::MySqlConnection, table: &str) -> Result<bool> {
         let rows = sqlx::query(&format!("SHOW INDEX FROM {table}"))
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await?;
         let mut indexes =
-            std::collections::HashMap::<String, Vec<(u64, Option<String>, bool)>>::new();
-        for row in rows {
-            let name: String = row.try_get("Key_name")?;
+            std::collections::HashMap::<&[u8], Vec<(u64, Option<&[u8]>, bool)>>::new();
+        // SHOW INDEX can label text fields (notably Index_type) as VARBINARY
+        // on MySQL 8. Compare their wire bytes for both text and binary collations.
+        for row in &rows {
+            let name: &[u8] = row.try_get("Key_name")?;
             let sequence: u64 = row.try_get("Seq_in_index")?;
-            let column: Option<String> = row.try_get("Column_name")?;
+            let column: Option<&[u8]> = row.try_get("Column_name")?;
             let prefix: Option<u64> = row.try_get("Sub_part")?;
-            let order: Option<String> = row.try_get("Collation")?;
-            let kind: String = row.try_get("Index_type")?;
+            let order: Option<&[u8]> = row.try_get("Collation")?;
+            let kind: &[u8] = row.try_get("Index_type")?;
             // MySQL calls this Visible; MariaDB calls its inverse Ignored.
             let visible =
-                metadata_flag(&row, "Visible", "YES")? && metadata_flag(&row, "Ignored", "NO")?;
-            let usable =
-                visible && kind == "BTREE" && prefix.is_none() && order.as_deref() == Some("A");
+                metadata_flag(row, "Visible", b"YES")? && metadata_flag(row, "Ignored", b"NO")?;
+            let usable = visible && kind == b"BTREE" && prefix.is_none() && order == Some(b"A");
             indexes
                 .entry(name)
                 .or_default()
@@ -688,20 +699,91 @@ mod mysql {
         for columns in indexes.values_mut() {
             columns.sort_by_key(|(sequence, _, _)| *sequence);
             if columns.len() == 2
-                && columns.iter().zip(["expires", "id"]).enumerate().all(
-                    |(position, ((sequence, name, usable), expected))| {
+                && columns
+                    .iter()
+                    .zip([b"expires".as_slice(), b"id"])
+                    .enumerate()
+                    .all(|(position, ((sequence, name, usable), expected))| {
                         *sequence == position as u64 + 1
                             && *usable
-                            && name
-                                .as_deref()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(expected))
-                    },
-                )
+                            && name.is_some_and(|name| name.eq_ignore_ascii_case(expected))
+                    })
             {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    // MySQL TEXT is byte-limited. Reject before dispatch even when the server's
+    // SQL mode would otherwise truncate the value and return only a warning.
+    const MAX_SESSION_JSON_BYTES: usize = 65_535;
+
+    fn table_status_target(table: &str) -> (String, String) {
+        let mut quoted = None;
+        let mut characters = table.char_indices().peekable();
+        let mut separator = None;
+        while let Some((position, character)) = characters.next() {
+            if let Some(delimiter) = quoted {
+                if character == delimiter {
+                    if characters
+                        .peek()
+                        .is_some_and(|(_, next)| *next == delimiter)
+                    {
+                        characters.next();
+                    } else {
+                        quoted = None;
+                    }
+                }
+            } else if matches!(character, '`' | '"') {
+                quoted = Some(character);
+            } else if character == '.' {
+                separator = Some(position);
+                break;
+            }
+        }
+        let (database, name) = match separator {
+            Some(position) => (
+                format!("FROM {}", table[..position].trim()),
+                table[position + 1..].trim(),
+            ),
+            None => (String::new(), table.trim()),
+        };
+        let name = if let Some(value) = name.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+            value.replace("``", "`")
+        } else if let Some(value) = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            value.replace("\"\"", "\"")
+        } else {
+            name.to_owned()
+        };
+        (database, name)
+    }
+
+    #[cfg(test)]
+    mod migration_tests {
+        #[test]
+        fn status_lookup_preserves_qualified_and_quoted_identifiers() {
+            for (table, database, name) in [
+                ("sessions", "", "sessions"),
+                ("app.sessions", "FROM app", "sessions"),
+                ("`app.db`.`session.table`", "FROM `app.db`", "session.table"),
+                (
+                    "`app``db`.`session``table`",
+                    "FROM `app``db`",
+                    "session`table",
+                ),
+                (
+                    "\"app.db\".\"session.table\"",
+                    "FROM \"app.db\"",
+                    "session.table",
+                ),
+            ] {
+                assert_eq!(
+                    super::table_status_target(table),
+                    (database.to_owned(), name.to_owned())
+                );
+            }
+        }
     }
 
     /// MySQL/MariaDB-backed session store.
@@ -729,16 +811,55 @@ mod mysql {
         }
 
         pub async fn migrate(&self) -> Result {
+            // Reuse this connection for DDL and metadata so a single-connection
+            // pool never waits for itself while checking engine and charset.
+            let mut connection = self.pool.acquire().await?;
             let sql = format!(
                 "CREATE TABLE IF NOT EXISTS {table} (\
                     id VARCHAR(128) PRIMARY KEY NOT NULL, \
                     expires BIGINT NULL, \
-                    session TEXT NOT NULL\
-                )",
+                    session TEXT CHARACTER SET utf8mb4 NOT NULL\
+                ) ENGINE=InnoDB",
                 table = self.table
             );
-            sqlx::query(&sql).execute(&self.pool).await?;
-            if has_expiry_index(&self.pool, &self.table).await? {
+            sqlx::query(&sql).execute(&mut *connection).await?;
+            let (database, name) = table_status_target(&self.table);
+            let statuses = sqlx::query(&format!("SHOW TABLE STATUS {database} WHERE Name = ?"))
+                .bind(&name)
+                .fetch_all(&mut *connection)
+                .await?;
+            // Metadata collation can match more than one case-sensitive table.
+            // Prefer the exact name; a sole folded match covers deployments
+            // configured with lower_case_table_names.
+            let status = statuses
+                .iter()
+                .find(|row| row.try_get::<&str, _>("Name").ok() == Some(name.as_str()))
+                .or_else(|| (statuses.len() == 1).then(|| &statuses[0]))
+                .ok_or_else(|| anyhow::anyhow!("could not identify MySQL session table"))?;
+            let engine: Option<String> = status.try_get("Engine")?;
+            anyhow::ensure!(
+                engine
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("InnoDB")),
+                "MySQL session table must use InnoDB for atomic rotation; convert the existing table explicitly before using this store"
+            );
+            // Connection encoding does not change the storage charset of an
+            // existing column. Reject incompatible legacy tables instead of
+            // allowing strict-mode failures or non-strict character replacement.
+            let column = sqlx::query(&format!(
+                "SHOW FULL COLUMNS FROM {} LIKE 'session'",
+                self.table
+            ))
+            .fetch_one(&mut *connection)
+            .await?;
+            let collation: Option<String> = column.try_get("Collation")?;
+            anyhow::ensure!(
+                collation
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("utf8mb4_")),
+                "MySQL session column must use utf8mb4; migrate the existing column explicitly before using this store"
+            );
+            if has_expiry_index(&mut connection, &self.table).await? {
                 return Ok(());
             }
             let sql = format!(
@@ -746,7 +867,7 @@ mod mysql {
                 expiry_index_name(&self.table),
                 self.table
             );
-            if let Err(error) = sqlx::query(&sql).execute(&self.pool).await {
+            if let Err(error) = sqlx::query(&sql).execute(&mut *connection).await {
                 // MySQL has no CREATE INDEX IF NOT EXISTS. Only suppress the
                 // precise duplicate-index error, including concurrent startups.
                 let duplicate = error
@@ -810,11 +931,16 @@ mod mysql {
 
         async fn store_session(&self, session: Session) -> Result<Option<String>> {
             let id = session.id().to_string();
+            let (json, revision) = session.serialize_json()?;
+            anyhow::ensure!(
+                json.len() <= MAX_SESSION_JSON_BYTES,
+                "serialized MySQL session exceeds the TEXT limit of {MAX_SESSION_JSON_BYTES} bytes"
+            );
+            // An entirely local size rejection has not attempted a backend
+            // write, so it must not consume a fresh session's insert authority.
             let attempt = session.persistence_attempt()?;
             let origin = attempt.origin.clone();
-            let (snapshot, revision) = session.persistence_snapshot();
-            let json = serde_json::to_string(&snapshot)?;
-            let expires = expiry_unix(&snapshot);
+            let expires = expiry_unix(&session);
             let mut write = session.begin_backend_write(&origin, true).await?;
             if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                 let mut tx = self.pool.begin().await?;
