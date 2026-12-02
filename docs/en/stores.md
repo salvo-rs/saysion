@@ -199,6 +199,13 @@ saysion = { version = "0.4", features = ["sqlx-postgres"] }
 All three SQLx stores share the same API and use a `sqlx::Pool` for
 connection pooling.
 
+When upgrading from saysion 0.4.x, update the application's SQLx dependency
+to 0.9.1 or newer in the 0.9 series if you pass a pool to `new`. Applications
+using `from_url` can keep the same call. The schema and stored sessions carry
+over. Literal table names work with `with_table("app.sessions")`. For a
+runtime-configured identifier, validate it against the application's allowed
+tables before passing `sqlx::AssertSqlSafe(name)`.
+
 ```rust
 use saysion::{Session, SessionStore, SqlxPostgresStore};
 

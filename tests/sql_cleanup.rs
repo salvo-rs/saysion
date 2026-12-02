@@ -1,6 +1,7 @@
 #![cfg(feature = "sqlx-sqlite")]
 
 use saysion::{Session, SessionStore, SqlxSqliteStore, time::OffsetDateTime};
+use sqlx::AssertSqlSafe;
 
 #[tokio::test]
 async fn cleanup_indexes_support_main_and_attached_schema_table_names() {
@@ -29,10 +30,10 @@ async fn cleanup_indexes_support_main_and_attached_schema_table_names() {
         let store = SqlxSqliteStore::new(pool.clone()).with_table(qualified);
         store.migrate().await.unwrap();
         store.migrate().await.unwrap();
-        let (indexes,): (i64,) = sqlx::query_as(&format!(
+        let (indexes,): (i64,) = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {schema}.sqlite_master \
              WHERE type = 'index' AND tbl_name = ? AND name LIKE 'saysion_expiry_%'"
-        ))
+        )))
         .bind(name)
         .fetch_one(&pool)
         .await
@@ -136,10 +137,10 @@ async fn equivalent_table_names_reuse_the_existing_expiry_index() {
         }
     }
     for schema in ["main", "\"other.db\""] {
-        let (indexes,): (i64,) = sqlx::query_as(&format!(
+        let (indexes,): (i64,) = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {schema}.sqlite_master \
              WHERE type = 'index' AND name LIKE 'saysion_expiry_%'"
-        ))
+        )))
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -152,6 +153,10 @@ async fn unrelated_partial_or_prefix_columns_do_not_replace_the_expiry_index() {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     for (table, unsuitable) in [
         ("wrong_partial", "(expires, id) WHERE expires > 100"),
+        (
+            "misleading_comment",
+            "(expires, id) WHERE expires > 100 -- WHERE expires IS NOT NULL",
+        ),
         ("wrong_order", "(id, expires)"),
         ("wrong_collation", "(expires, id COLLATE NOCASE)"),
         ("wrong_identifier", "(expires, id) WHERE expiresisnotnull"),
@@ -160,16 +165,16 @@ async fn unrelated_partial_or_prefix_columns_do_not_replace_the_expiry_index() {
             "(expires, id) WHERE expires IS (NOT NULL)",
         ),
     ] {
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "CREATE TABLE {table} (id TEXT PRIMARY KEY NOT NULL, expires INTEGER, \
              session TEXT NOT NULL, expiresisnotnull INTEGER)"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "CREATE INDEX user_{table} ON {table} {unsuitable}"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
@@ -190,4 +195,32 @@ async fn unrelated_partial_or_prefix_columns_do_not_replace_the_expiry_index() {
             "preserve user index and add usable index for {table}"
         );
     }
+}
+
+#[tokio::test]
+async fn partial_index_ignores_comments_and_quoted_where_identifiers() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, expires INTEGER, session TEXT)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE INDEX \"WHERE\" ON sessions (expires, id) \
+         WHERE ((\"expires\" IS /* WHERE */ NOT NULL)) -- WHERE expires > 100",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    SqlxSqliteStore::new(pool.clone())
+        .with_table("sessions")
+        .migrate()
+        .await
+        .unwrap();
+    let (indexes,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='sessions' AND sql IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(indexes, 1);
 }

@@ -10,6 +10,7 @@ mod common;
 use std::time::Duration;
 
 use saysion::{Session, SessionStore, SqlxPostgresStore};
+use sqlx::AssertSqlSafe;
 
 fn url() -> String {
     std::env::var("POSTGRES_URL")
@@ -32,7 +33,7 @@ impl std::ops::Deref for TestStore {
 
 impl TestStore {
     async fn finish(self) {
-        sqlx::query(&format!("DROP TABLE {}", self.table))
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {}", self.table)))
             .execute(&self.pool)
             .await
             .expect("drop test table");
@@ -45,7 +46,7 @@ async fn fresh_store() -> TestStore {
         .await
         .expect("connect to postgres");
     let table = format!("saysion_test_{:016x}", rand::random::<u64>());
-    let store = SqlxPostgresStore::new(pool.clone()).with_table(&table);
+    let store = SqlxPostgresStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     store.migrate().await.expect("migrate");
     TestStore { store, pool, table }
 }
@@ -57,12 +58,14 @@ async fn pg_rejects_a_valid_blob_bound_to_another_record() {
     let pool = store.pool.clone();
     let table = store.table.clone();
     common::assert_identity_binding(&*store, |id, blob| async move {
-        sqlx::query(&format!("UPDATE {table} SET session = $1 WHERE id = $2"))
-            .bind(blob)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET session = $1 WHERE id = $2"
+        )))
+        .bind(blob)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     })
     .await;
     store.finish().await;
@@ -138,7 +141,7 @@ async fn pg_concurrent_first_migrations_create_one_usable_table() {
     let barrier = Arc::new(tokio::sync::Barrier::new(8));
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..8 {
-        let store = SqlxPostgresStore::new(pool.clone()).with_table(&table);
+        let store = SqlxPostgresStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
         let barrier = barrier.clone();
         tasks.spawn(async move {
             barrier.wait().await;
@@ -151,14 +154,14 @@ async fn pg_concurrent_first_migrations_create_one_usable_table() {
         }
     })
     .await;
-    let store = SqlxPostgresStore::new(pool.clone()).with_table(&table);
+    let store = SqlxPostgresStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     if outcome.is_ok() {
         let cookie = store.store_session(Session::new()).await.unwrap().unwrap();
         assert!(store.load_session(cookie).await.unwrap().is_some());
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    sqlx::query(&format!("DROP TABLE IF EXISTS {table}"))
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
         .execute(&pool)
         .await
         .unwrap();
@@ -173,21 +176,25 @@ async fn pg_failed_migration_rolls_back_and_releases_coordination() {
     let table = format!("saysion_failed_migration_{:016x}", rand::random::<u64>());
     // An existing incompatible relation makes CREATE INDEX fail after the lock
     // has been acquired. Dropping the transaction must not strand that lock.
-    sqlx::query(&format!("CREATE TABLE {table} (id TEXT PRIMARY KEY)"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    let store = SqlxPostgresStore::new(pool.clone()).with_table(&table);
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE TABLE {table} (id TEXT PRIMARY KEY)"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = SqlxPostgresStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     assert!(store.migrate().await.is_err());
-    sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN expires BIGINT"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE {table} ADD COLUMN expires BIGINT"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(5), store.migrate())
         .await
         .expect("the failed migration must release its advisory lock")
         .unwrap();
-    sqlx::query(&format!("DROP TABLE {table}"))
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
         .execute(&pool)
         .await
         .unwrap();
@@ -204,7 +211,7 @@ async fn pg_equivalent_table_names_reuse_the_expiry_index() {
         .unwrap();
     let qualified = format!("\"{}\".\"{}\"", schema.replace('"', "\"\""), store.table);
     SqlxPostgresStore::new(store.pool.clone())
-        .with_table(qualified)
+        .with_table(AssertSqlSafe(qualified.as_str()))
         .migrate()
         .await
         .unwrap();
@@ -222,34 +229,51 @@ async fn pg_equivalent_table_names_reuse_the_expiry_index() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL; exercised by the backend CI job"]
-async fn pg_unrelated_partial_index_is_preserved_without_replacing_cleanup_index() {
+async fn pg_reuses_indexes_with_compatible_cleanup_keys() {
     let pool = sqlx::PgPool::connect(&url()).await.unwrap();
-    let table = format!("saysion_partial_{:016x}", rand::random::<u64>());
-    sqlx::query(&format!(
-        "CREATE TABLE {table} (id TEXT PRIMARY KEY NOT NULL, expires BIGINT, session TEXT NOT NULL)"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(&format!(
-        "CREATE INDEX user_{table} ON {table} (expires,id) WHERE expires > 100"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    let store = SqlxPostgresStore::new(pool.clone()).with_table(&table);
-    store.migrate().await.unwrap();
-    let (indexes,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM pg_index WHERE indrelid=to_regclass($1) AND NOT indisprimary",
-    )
-    .bind(&table)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    sqlx::query(&format!("DROP TABLE {table}"))
+    for (definition, expected) in [
+        ("(expires, id)", 1),
+        (
+            "(expires, id) INCLUDE (session) WHERE expires IS NOT NULL",
+            1,
+        ),
+        ("(expires DESC, id DESC)", 1),
+        ("(expires, id) WHERE expires > 100", 2),
+        ("(expires) INCLUDE (id)", 2),
+        ("(expires, id DESC)", 2),
+        (r#"(expires, id COLLATE "C")"#, 2),
+        ("(expires, id text_pattern_ops)", 2),
+    ] {
+        let table = format!("saysion_keys_{:016x}", rand::random::<u64>());
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TABLE {table} (id TEXT PRIMARY KEY NOT NULL, expires BIGINT, session TEXT NOT NULL)"
+        )))
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE INDEX user_{table} ON {table} {definition}"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let store = SqlxPostgresStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
+        store.migrate().await.unwrap();
+        let (indexes,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM pg_index WHERE indrelid=to_regclass($1) AND NOT indisprimary",
+        )
+        .bind(&table)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            indexes, expected,
+            "cleanup index compatibility for {definition}"
+        );
+    }
     pool.close().await;
-    assert_eq!(indexes, 2);
 }
