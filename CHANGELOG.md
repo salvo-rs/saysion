@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- SQL stores use SQLx 0.9.1. Applications passing a pool to `new` must use
+  a SQLx 0.9 pool. Literal names still work with `with_table`; pass validated
+  dynamic identifiers using `sqlx::AssertSqlSafe`. The database schema and
+  stored sessions are compatible. See the [store guide](docs/en/stores.md#sqlx-postgresql--sqlite--mysql).
+- SQLite builds require patched `libsqlite3-sys >=0.39.0`. MySQL retains
+  non-TLS RSA authentication with `rsa >=0.10.0`. Both floors apply to
+  downstream users. The dependency audit now runs without advisory exceptions.
+
 ## 0.4.1 — 2026-11-17
 
 ### Correctness and lifecycle

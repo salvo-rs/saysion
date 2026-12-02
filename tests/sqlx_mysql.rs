@@ -10,6 +10,7 @@ mod common;
 use std::time::Duration;
 
 use saysion::{Session, SessionStore, SqlxMySqlStore};
+use sqlx::AssertSqlSafe;
 
 fn url() -> String {
     std::env::var("MYSQL_URL")
@@ -32,7 +33,7 @@ impl std::ops::Deref for TestStore {
 
 impl TestStore {
     async fn finish(self) {
-        sqlx::query(&format!("DROP TABLE {}", self.table))
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {}", self.table)))
             .execute(&self.pool)
             .await
             .expect("drop test table");
@@ -45,7 +46,7 @@ async fn fresh_store() -> TestStore {
         .await
         .expect("connect to mysql");
     let table = format!("saysion_test_{:016x}", rand::random::<u64>());
-    let store = SqlxMySqlStore::new(pool.clone()).with_table(&table);
+    let store = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     store.migrate().await.expect("migrate");
     TestStore { store, pool, table }
 }
@@ -57,12 +58,14 @@ async fn mysql_rejects_a_valid_blob_bound_to_another_record() {
     let pool = store.pool.clone();
     let table = store.table.clone();
     common::assert_identity_binding(&*store, |id, blob| async move {
-        sqlx::query(&format!("UPDATE {table} SET session = ? WHERE id = ?"))
-            .bind(blob)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET session = ? WHERE id = ?"
+        )))
+        .bind(blob)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     })
     .await;
     store.finish().await;
@@ -130,16 +133,16 @@ async fn mysql_migration_is_idempotent_and_cleanup_is_bounded() {
         "saysion_cleanup_{}",
         saysion::time::OffsetDateTime::now_utc().unix_timestamp_nanos()
     );
-    let store = SqlxMySqlStore::new(pool.clone()).with_table(&table);
+    let store = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     store.migrate().await.unwrap();
     store.migrate().await.unwrap();
     let (first, second) = tokio::join!(store.migrate(), store.migrate());
     first.unwrap();
     second.unwrap();
     for index in 0..7 {
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (id, expires, session) VALUES (?, ?, '{{}}')"
-        ))
+        )))
         .bind(format!("expired-{index}"))
         .bind(saysion::time::OffsetDateTime::now_utc().unix_timestamp() - 60)
         .execute(&pool)
@@ -150,7 +153,7 @@ async fn mysql_migration_is_idempotent_and_cleanup_is_bounded() {
     assert_eq!(store.cleanup_batch(3).await.unwrap(), 3);
     assert_eq!(store.cleanup_batch(3).await.unwrap(), 1);
     assert_eq!(store.cleanup_batch(3).await.unwrap(), 0);
-    sqlx::query(&format!("DROP TABLE {table}"))
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
         .execute(&pool)
         .await
         .unwrap();
@@ -193,7 +196,7 @@ async fn mysql_nonstrict_overflow_does_not_acknowledge_or_replace_data() {
         .await
         .unwrap();
     let table = format!("saysion_size_{:016x}", rand::random::<u64>());
-    let store = SqlxMySqlStore::new(pool.clone()).with_table(&table);
+    let store = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     store.migrate().await.unwrap();
     let mut session = Session::new();
     session.insert("value", "original").unwrap();
@@ -208,7 +211,7 @@ async fn mysql_nonstrict_overflow_does_not_acknowledge_or_replace_data() {
         .unwrap()
         .unwrap()
         .get::<String>("value");
-    sqlx::query(&format!("DROP TABLE {table}"))
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
         .execute(&pool)
         .await
         .unwrap();
@@ -232,12 +235,14 @@ async fn mysql_unicode_roundtrips_under_strict_and_nonstrict_modes() {
         .await
         .unwrap();
     let table = format!("saysion_unicode_{:016x}", rand::random::<u64>());
-    let store = SqlxMySqlStore::new(pool.clone()).with_table(&table);
+    let store = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     store.migrate().await.unwrap();
-    let column = sqlx::query(&format!("SHOW FULL COLUMNS FROM {table} LIKE 'session'"))
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let column = sqlx::query(AssertSqlSafe(format!(
+        "SHOW FULL COLUMNS FROM {table} LIKE 'session'"
+    )))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let collation: String = column.try_get("Collation").unwrap();
     assert!(collation.starts_with("utf8mb4_"), "{collation}");
     for mode in [
@@ -264,7 +269,7 @@ async fn mysql_unicode_roundtrips_under_strict_and_nonstrict_modes() {
             "Unicode must roundtrip under sql_mode={mode}"
         );
     }
-    sqlx::query(&format!("DROP TABLE {table}"))
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
         .execute(&pool)
         .await
         .unwrap();
@@ -277,28 +282,28 @@ async fn mysql_migration_rejects_legacy_charsets_without_altering_data() {
     let pool = sqlx::MySqlPool::connect(&url()).await.unwrap();
     for charset in ["latin1", "utf8mb3"] {
         let table = format!("saysion_charset_{:016x}", rand::random::<u64>());
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "CREATE TABLE {table} (id VARCHAR(128) PRIMARY KEY NOT NULL, \
              expires BIGINT NULL, session TEXT CHARACTER SET {charset} NOT NULL)"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (id, session) VALUES ('original', 'preserve this value')"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
-        let store = SqlxMySqlStore::new(pool.clone()).with_table(&table);
+        let store = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
         let result = store.migrate().await;
-        let (value,): (String,) = sqlx::query_as(&format!(
+        let (value,): (String,) = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT session FROM {table} WHERE id = 'original'"
-        ))
+        )))
         .fetch_one(&pool)
         .await
         .unwrap();
-        sqlx::query(&format!("DROP TABLE {table}"))
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
             .execute(&pool)
             .await
             .unwrap();
@@ -321,7 +326,7 @@ async fn mysql_migration_uses_innodb_despite_a_nontransactional_default() {
         .await
         .unwrap();
     let table = format!("saysion_engine_{:016x}", rand::random::<u64>());
-    let store = SqlxMySqlStore::new(pool.clone()).with_table(&table);
+    let store = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     store.migrate().await.unwrap();
     let old_cookie = store.store_session(Session::new()).await.unwrap().unwrap();
     let mut session = store
@@ -330,16 +335,16 @@ async fn mysql_migration_uses_innodb_despite_a_nontransactional_default() {
         .unwrap()
         .unwrap();
     session.regenerate();
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO {table} (id, session) VALUES (?, '{{}}')"
-    ))
+    )))
     .bind(session.id())
     .execute(&pool)
     .await
     .unwrap();
     let result = store.store_session(session).await;
     let old_still_loads = store.load_session(old_cookie).await.unwrap().is_some();
-    sqlx::query(&format!("DROP TABLE {table}"))
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
         .execute(&pool)
         .await
         .unwrap();
@@ -358,26 +363,26 @@ async fn mysql_migration_rejects_an_existing_nontransactional_table() {
         .unwrap();
     let name = format!("saysion.engine_{:016x}", rand::random::<u64>());
     let table = format!("`{}`.`{name}`", database.replace('`', "``"));
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "CREATE TABLE {table} (id VARCHAR(128) PRIMARY KEY NOT NULL, \
          expires BIGINT NULL, session TEXT NOT NULL) ENGINE=MyISAM"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO {table} (id, session) VALUES ('original', 'keep this value')"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
-    let store = SqlxMySqlStore::new(pool.clone()).with_table(&table);
+    let store = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     let result = store.migrate().await;
-    let (value,): (String,) = sqlx::query_as(&format!("SELECT session FROM {table}"))
+    let (value,): (String,) = sqlx::query_as(AssertSqlSafe(format!("SELECT session FROM {table}")))
         .fetch_one(&pool)
         .await
         .unwrap();
-    sqlx::query(&format!("DROP TABLE {table}"))
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
         .execute(&pool)
         .await
         .unwrap();
