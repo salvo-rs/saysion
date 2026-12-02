@@ -84,7 +84,7 @@ async fn postgres_lifecycle_contract() -> saysion::Result {
         .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/saysion_test".into());
     let store = saysion::SqlxPostgresStore::from_url(&url)
         .await?
-        .with_table(namespace());
+        .with_table(sqlx::AssertSqlSafe(namespace()));
     store.migrate().await?;
     rotation_contract(&store).await
 }
@@ -97,7 +97,7 @@ async fn mysql_lifecycle_contract() -> saysion::Result {
         .unwrap_or_else(|_| "mysql://root:root@127.0.0.1/saysion_test".into());
     let store = saysion::SqlxMySqlStore::from_url(&url)
         .await?
-        .with_table(namespace());
+        .with_table(sqlx::AssertSqlSafe(namespace()));
     store.migrate().await?;
     rotation_contract(&store).await
 }

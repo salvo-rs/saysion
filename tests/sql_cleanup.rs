@@ -1,6 +1,7 @@
 #![cfg(feature = "sqlx-sqlite")]
 
 use saysion::{Session, SessionStore, SqlxSqliteStore, time::OffsetDateTime};
+use sqlx::AssertSqlSafe;
 
 #[tokio::test]
 async fn cleanup_indexes_support_main_and_attached_schema_table_names() {
@@ -29,10 +30,10 @@ async fn cleanup_indexes_support_main_and_attached_schema_table_names() {
         let store = SqlxSqliteStore::new(pool.clone()).with_table(qualified);
         store.migrate().await.unwrap();
         store.migrate().await.unwrap();
-        let (indexes,): (i64,) = sqlx::query_as(&format!(
+        let (indexes,): (i64,) = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {schema}.sqlite_master \
              WHERE type = 'index' AND tbl_name = ? AND name LIKE 'saysion_expiry_%'"
-        ))
+        )))
         .bind(name)
         .fetch_one(&pool)
         .await
