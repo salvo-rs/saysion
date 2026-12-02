@@ -50,6 +50,25 @@ fn parse_session(json: &str, cookie_value: &str) -> crate::Result<Option<Session
     serde_json::from_str::<Session>(json)?.validate_loaded(cookie_value)
 }
 
+/// Confirm a committed write while its lifecycle guard is held. Poll the
+/// backend's delete only if destruction raced with the write.
+async fn finish_save<T>(
+    session: Session,
+    revision: crate::session::SaveRevision,
+    mut write: crate::SessionWriteGuard,
+    delete_written: impl Future<Output = sqlx::Result<T>>,
+) -> crate::Result<Option<String>> {
+    if let Err(error) = write.finish() {
+        write.require_cleanup();
+        delete_written.await?;
+        write.confirm_removed();
+        return Err(error);
+    }
+    session.mark_persisted();
+    session.acknowledge_revision(revision);
+    Ok(session.into_cookie_value())
+}
+
 // A duplicate identity must never overwrite another session, including when a
 // caller races a first insert or a rotated identity happens to collide.
 fn map_insert_error(error: sqlx::Error) -> crate::Error {
@@ -204,7 +223,7 @@ mod pg {
             let origin = attempt.origin.clone();
             let (json, revision) = session.serialize_json()?;
             let expires = expiry_unix(&session);
-            let mut write = session.begin_backend_write(&origin, true).await?;
+            let write = session.begin_backend_write(&origin, true).await?;
             if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                 let mut tx = self.pool.begin().await?;
                 let delete = format!("DELETE FROM {} WHERE id = $1", self.table);
@@ -256,19 +275,14 @@ mod pg {
                     .await
                     .map_err(map_insert_error)?;
             }
-            if let Err(error) = write.finish() {
-                write.require_cleanup();
+            finish_save(session, revision, write, async {
                 let delete = format!("DELETE FROM {} WHERE id = $1", self.table);
                 sqlx::query(AssertSqlSafe(delete))
                     .bind(&id)
                     .execute(&self.pool)
-                    .await?;
-                write.confirm_removed();
-                return Err(error);
-            }
-            session.mark_persisted();
-            session.acknowledge_revision(revision);
-            Ok(session.into_cookie_value())
+                    .await
+            })
+            .await
         }
 
         async fn destroy_session(&self, mut session: Session) -> Result {
@@ -443,7 +457,7 @@ mod sqlite {
             let origin = attempt.origin.clone();
             let (json, revision) = session.serialize_json()?;
             let expires = expiry_unix(&session);
-            let mut write = session.begin_backend_write(&origin, true).await?;
+            let write = session.begin_backend_write(&origin, true).await?;
             if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                 let mut tx = self.pool.begin().await?;
                 let delete = format!("DELETE FROM {} WHERE id = ?", self.table);
@@ -495,19 +509,14 @@ mod sqlite {
                     .await
                     .map_err(map_insert_error)?;
             }
-            if let Err(error) = write.finish() {
-                write.require_cleanup();
+            finish_save(session, revision, write, async {
                 let delete = format!("DELETE FROM {} WHERE id = ?", self.table);
                 sqlx::query(AssertSqlSafe(delete))
                     .bind(&id)
                     .execute(&self.pool)
-                    .await?;
-                write.confirm_removed();
-                return Err(error);
-            }
-            session.mark_persisted();
-            session.acknowledge_revision(revision);
-            Ok(session.into_cookie_value())
+                    .await
+            })
+            .await
         }
 
         async fn destroy_session(&self, mut session: Session) -> Result {
@@ -777,7 +786,7 @@ mod mysql {
             let attempt = session.persistence_attempt()?;
             let origin = attempt.origin.clone();
             let expires = expiry_unix(&session);
-            let mut write = session.begin_backend_write(&origin, true).await?;
+            let write = session.begin_backend_write(&origin, true).await?;
             if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                 let mut tx = self.pool.begin().await?;
                 let delete = format!("DELETE FROM {} WHERE id = ?", self.table);
@@ -829,19 +838,14 @@ mod mysql {
                     .await
                     .map_err(map_insert_error)?;
             }
-            if let Err(error) = write.finish() {
-                write.require_cleanup();
+            finish_save(session, revision, write, async {
                 let delete = format!("DELETE FROM {} WHERE id = ?", self.table);
                 sqlx::query(AssertSqlSafe(delete))
                     .bind(&id)
                     .execute(&self.pool)
-                    .await?;
-                write.confirm_removed();
-                return Err(error);
-            }
-            session.mark_persisted();
-            session.acknowledge_revision(revision);
-            Ok(session.into_cookie_value())
+                    .await
+            })
+            .await
         }
 
         async fn destroy_session(&self, mut session: Session) -> Result {
