@@ -113,10 +113,22 @@ async fn redis_expired_write_removes_key_instead_of_persisting_it() {
         .with_prefix(&prefix);
     let mut session = Session::new();
     let key = format!("{}{}", prefix, session.id());
-    store.store_session(session.clone()).await.unwrap();
+    let cookie = store.store_session(session.clone()).await.unwrap().unwrap();
+    let mut stale = store.load_session(cookie).await.unwrap().unwrap();
+    let observer = session.clone();
+    session.insert("updated", true).unwrap();
 
-    session.set_expiry(saysion::time::OffsetDateTime::now_utc() - Duration::from_secs(1));
+    let past = saysion::time::OffsetDateTime::now_utc() - Duration::from_secs(1);
+    session.set_expiry(past);
     assert!(store.store_session(session).await.unwrap().is_none());
+    assert!(
+        !observer.data_changed(),
+        "confirmed expired removal must acknowledge captured data"
+    );
+    stale.set_expiry(past);
+    let err = store.store_session(stale).await.unwrap_err();
+    assert!(err.downcast_ref::<saysion::SessionConflict>().is_some());
+
     let mut conn = redis::Client::open(url())
         .unwrap()
         .get_multiplexed_async_connection()
@@ -124,6 +136,15 @@ async fn redis_expired_write_removes_key_instead_of_persisting_it() {
         .unwrap();
     let exists: bool = conn.exists(&key).await.unwrap();
     assert!(!exists);
+
+    let mut fresh_expired = Session::new();
+    let fresh_key = format!("{}{}", prefix, fresh_expired.id());
+    let _: () = conn.set(&fresh_key, "occupied").await.unwrap();
+    fresh_expired.set_expiry(past);
+    let err = store.store_session(fresh_expired).await.unwrap_err();
+    assert!(err.downcast_ref::<saysion::SessionConflict>().is_some());
+    let preserved: Option<String> = conn.get(&fresh_key).await.unwrap();
+    assert_eq!(preserved.as_deref(), Some("occupied"));
 
     let permanent = Session::new();
     let permanent_key = format!("{}{}", prefix, permanent.id());
