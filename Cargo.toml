@@ -8,8 +8,8 @@ description = "Async session support with pluggable stores"
 readme = "README.md"
 edition = "2024"
 rust-version = "1.95"
-keywords = []
-categories = []
+keywords = ["http", "session", "web", "cookie", "async"]
+categories = ["web-programming::http-server", "asynchronous"]
 authors = [
   "Yoshua Wuyts <yoshuawuyts@gmail.com>",
   "Jacob Rothstein <hi@jbr.me>",

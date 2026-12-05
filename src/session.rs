@@ -80,7 +80,7 @@ impl SaveRevision {
 
     fn acknowledge(mut self) {
         let shared = self.data.take().expect("save revision already completed");
-        let mut data = shared.write().unwrap();
+        let mut data = shared.write().unwrap_or_else(|error| error.into_inner());
         if data.overlapping_saves {
             data.uncertain_save = true;
         } else {
@@ -216,11 +216,15 @@ impl Default for Session {
     }
 }
 
-/// generates a random cookie value
-fn generate_cookie(len: usize) -> String {
-    let mut key = vec![0u8; len];
-    rand::rng().fill_bytes(&mut key);
-    BASE64_STANDARD.encode(key)
+/// Generates a 64-byte server cookie value and its BLAKE3 session ID using a
+/// stack buffer, avoiding heap buffer allocation and Base64 re-decoding.
+fn generate_server_identity() -> (String, String) {
+    let mut raw = [0u8; SERVER_COOKIE_BYTES];
+    rand::rng().fill_bytes(&mut raw);
+    let cookie_value = BASE64_STANDARD.encode(raw);
+    let hash = blake3::hash(&raw);
+    let id = BASE64_STANDARD.encode(hash.as_bytes());
+    (cookie_value, id)
 }
 
 impl Session {
@@ -228,7 +232,7 @@ impl Session {
     pub(crate) fn snapshot(&self) -> Self {
         #[cfg(test)]
         SNAPSHOT_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let data = self.data.read().unwrap();
+        let data = self.data.read().unwrap_or_else(|error| error.into_inner());
         self.snapshot_values(data.values.clone())
     }
 
@@ -253,7 +257,7 @@ impl Session {
 
     /// Capture data and a tracked revision before starting I/O.
     pub(crate) fn persistence_snapshot(&self) -> (Self, SaveRevision) {
-        let mut data = self.data.write().unwrap();
+        let mut data = self.data.write().unwrap_or_else(|error| error.into_inner());
         let snapshot = self.snapshot_values(data.values.clone());
         let revision = SaveRevision::capture(&self.data, &mut data);
         (snapshot, revision)
@@ -263,7 +267,7 @@ impl Session {
         &self,
         encode: impl FnOnce(&WireSession<'_>) -> Result<T, E>,
     ) -> Result<(T, SaveRevision), E> {
-        let mut data = self.data.write().unwrap();
+        let mut data = self.data.write().unwrap_or_else(|error| error.into_inner());
         let wire = WireSession {
             id: &self.id,
             expiry: self.expiry,
@@ -307,7 +311,11 @@ impl Session {
     }
 
     pub(crate) fn persistence_origin(&self) -> crate::Result<Option<String>> {
-        let origin = self.persisted_id.read().unwrap().clone();
+        let origin = self
+            .persisted_id
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         if origin.is_none() && (!self.fresh || self.creation_claimed.load(Ordering::Acquire)) {
             return Err(crate::SessionConflict.into());
         }
@@ -321,7 +329,10 @@ impl Session {
     }
 
     pub(crate) fn mark_persisted(&self) {
-        let mut origin = self.persisted_id.write().unwrap();
+        let mut origin = self
+            .persisted_id
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         // Never let a late update completion roll back a rotated identity.
         if origin.is_none() || self.rotation_from.as_deref() == origin.as_deref() {
             *origin = Some(self.id.clone());
@@ -396,7 +407,7 @@ impl Session {
     }
 
     pub(crate) fn immutable_snapshot(&self) -> (crate::SessionSnapshot, SaveRevision) {
-        let mut data = self.data.write().unwrap();
+        let mut data = self.data.write().unwrap_or_else(|error| error.into_inner());
         let snapshot =
             crate::SessionSnapshot::new(self.id.clone(), self.expiry, data.values.clone());
         let revision = SaveRevision::capture(&self.data, &mut data);
@@ -468,13 +479,18 @@ impl Session {
             return Err(crate::SessionConflict.into());
         }
         if Arc::strong_count(&self.data) > 1 {
-            let values = self.data.read().unwrap().values.clone();
+            let values = self
+                .data
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .values
+                .clone();
             self.data = Arc::new(RwLock::new(SessionData {
                 values,
                 ..SessionData::default()
             }));
         } else {
-            let mut data = self.data.write().unwrap();
+            let mut data = self.data.write().unwrap_or_else(|error| error.into_inner());
             data.persisted_revision = data.revision;
             data.uncertain_save = false;
             data.overlapping_saves = false;
@@ -506,8 +522,7 @@ impl Session {
     /// # }
     /// ```
     pub fn new() -> Self {
-        let cookie_value = generate_cookie(SERVER_COOKIE_BYTES);
-        let id = Session::id_from_cookie_value(&cookie_value).unwrap();
+        let (cookie_value, id) = generate_server_identity();
 
         Self {
             expiry: None,
@@ -659,11 +674,42 @@ impl Session {
     /// # }
     /// ```
     pub fn insert_raw(&mut self, key: &str, value: String) {
-        let mut data = self.data.write().unwrap();
+        let mut data = self.data.write().unwrap_or_else(|error| error.into_inner());
         if data.values.get(key) != Some(&value) {
             data.values.insert(key.to_string(), value);
             data.revision = data.revision.wrapping_add(1);
         }
+    }
+
+    /// Deserializes a value of type `T` from the session, distinguishing a
+    /// missing key (`Ok(None)`) from a JSON deserialization failure (`Err`).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use saysion::Session;
+    /// # fn main() -> saysion::Result {
+    /// let mut session = Session::new();
+    /// session.insert("key", vec![1_usize, 2, 3])?;
+    /// assert_eq!(session.try_get::<Vec<usize>>("key")?, Some(vec![1, 2, 3]));
+    /// assert_eq!(session.try_get::<Vec<usize>>("missing")?, None);
+    /// assert!(session.try_get::<bool>("key").is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn try_get<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, serde_json::Error> {
+        // User-defined Deserialize implementations may reenter this session.
+        // Keep only the string copy inside the critical section.
+        let Some(string) = ({
+            let data = self.data.read().unwrap_or_else(|error| error.into_inner());
+            data.values.get(key).cloned()
+        }) else {
+            return Ok(None);
+        };
+        serde_json::from_str(&string).map(Some)
     }
 
     /// deserializes a type T out of the session hashmap
@@ -681,13 +727,7 @@ impl Session {
     /// # }
     /// ```
     pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
-        // User-defined Deserialize implementations may reenter this session.
-        // Keep only the string copy inside the critical section.
-        let string = {
-            let data = self.data.read().unwrap();
-            data.values.get(key)?.clone()
-        };
-        serde_json::from_str(&string).ok()
+        self.try_get(key).ok().flatten()
     }
 
     /// returns the String value contained in the session hashmap
@@ -704,7 +744,7 @@ impl Session {
     /// # }
     /// ```
     pub fn get_raw(&self, key: &str) -> Option<String> {
-        let data = self.data.read().unwrap();
+        let data = self.data.read().unwrap_or_else(|error| error.into_inner());
         data.values.get(key).cloned()
     }
 
@@ -724,7 +764,7 @@ impl Session {
     /// # }
     /// ```
     pub fn remove(&mut self, key: &str) {
-        let mut data = self.data.write().unwrap();
+        let mut data = self.data.write().unwrap_or_else(|error| error.into_inner());
         if data.values.remove(key).is_some() {
             data.revision = data.revision.wrapping_add(1);
         }
@@ -745,7 +785,11 @@ impl Session {
     /// # }
     /// ```
     pub fn len(&self) -> usize {
-        self.data.read().unwrap().values.len()
+        self.data
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .values
+            .len()
     }
 
     /// returns a boolean indicating whether there are zero elements in the session hashmap
@@ -763,7 +807,11 @@ impl Session {
     /// # }
     /// ```
     pub fn is_empty(&self) -> bool {
-        return self.data.read().unwrap().values.is_empty();
+        self.data
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .values
+            .is_empty()
     }
 
     /// Generates a new id and cookie for this session
@@ -785,14 +833,18 @@ impl Session {
     /// # }
     /// ```
     pub fn regenerate(&mut self) {
-        let origin = self.persisted_id.read().unwrap().clone();
+        let origin = self
+            .persisted_id
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         // A clone that has already been superseded must not turn a stale
         // identity into a new rotation of another clone's saved identity.
         if origin.as_deref() == Some(self.id.as_str()) || self.rotation_from == origin {
             self.rotation_from = origin;
         }
-        let cookie_value = generate_cookie(SERVER_COOKIE_BYTES);
-        self.id = Session::id_from_cookie_value(&cookie_value).unwrap();
+        let (cookie_value, id) = generate_server_identity();
+        self.id = id;
         self.cookie_value = Some(cookie_value);
         self.metadata_changed.store(true, Ordering::Release);
     }
@@ -977,7 +1029,7 @@ impl Session {
         if self.metadata_changed.load(Ordering::Acquire) {
             return true;
         }
-        let data = self.data.read().unwrap();
+        let data = self.data.read().unwrap_or_else(|error| error.into_inner());
         data.uncertain_save || data.revision != data.persisted_revision
     }
 
@@ -1018,7 +1070,7 @@ impl Session {
     /// # }
     /// ```
     pub fn reset_data_changed(&self) {
-        let mut data = self.data.write().unwrap();
+        let mut data = self.data.write().unwrap_or_else(|error| error.into_inner());
         data.persisted_revision = data.revision;
         data.uncertain_save = false;
         self.metadata_changed.store(false, Ordering::Release);
@@ -1139,12 +1191,32 @@ mod read_tests {
         session.reset_data_changed();
 
         assert_eq!(session.get::<Vec<u64>>("numbers"), Some(vec![1, 2, 3]));
+        assert_eq!(session.try_get::<Vec<u64>>("numbers")?, Some(vec![1, 2, 3]));
         assert_eq!(session.get::<u64>("numbers"), None);
+        assert!(session.try_get::<u64>("numbers").is_err());
         assert_eq!(session.get::<serde_json::Value>("malformed"), None);
+        assert!(session.try_get::<serde_json::Value>("malformed").is_err());
         assert_eq!(session.get::<u64>("missing"), None);
+        assert_eq!(session.try_get::<u64>("missing")?, None);
         assert_eq!(session.get_raw("numbers").as_deref(), Some("[1,2,3]"));
         assert_eq!(session.get_raw("malformed").as_deref(), Some("{"));
         assert!(!session.data_changed());
+        Ok(())
+    }
+
+    #[test]
+    fn poisoned_locks_recover_without_cascading_panics() -> crate::Result {
+        let mut session = Session::new();
+        session.insert("key", 7_u32)?;
+        let clone = session.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = clone.data.write().unwrap();
+            panic!("simulate caller thread panic while holding session lock");
+        }));
+        assert_eq!(session.try_get::<u32>("key")?, Some(7));
+        session.insert("key", 8_u32)?;
+        assert_eq!(session.get::<u32>("key"), Some(8));
+        assert!(session.data_changed());
         Ok(())
     }
 }
