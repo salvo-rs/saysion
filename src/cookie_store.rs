@@ -36,7 +36,8 @@ impl CookieStore {
 impl SessionStore for CookieStore {
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
         let serialized = BASE64_STANDARD.decode(cookie_value)?;
-        let session: Session = postcard::from_bytes(&serialized)?;
+        let (session, rest) = postcard::take_from_bytes::<Session>(&serialized)?;
+        anyhow::ensure!(rest.is_empty(), "trailing bytes in cookie session payload");
         Ok(session.validate())
     }
 
@@ -143,6 +144,19 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(None, store.load_session(cookie_value).await?);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_trailing_bytes_after_session_payload() -> Result {
+        let store = CookieStore::new();
+        let mut session = Session::new();
+        session.insert("key", "value")?;
+        let cookie_value = store.store_session(session).await?.unwrap();
+        let mut bytes = BASE64_STANDARD.decode(cookie_value)?;
+        bytes.push(0);
+        let with_trailing = BASE64_STANDARD.encode(bytes);
+        assert!(store.load_session(with_trailing).await.is_err());
         Ok(())
     }
 }
