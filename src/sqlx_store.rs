@@ -29,6 +29,7 @@ struct PrebuiltSql {
     load: String,
     insert: String,
     update: String,
+    touch: String,
     delete_one: String,
     clear: String,
     count: String,
@@ -82,6 +83,29 @@ async fn finish_save<T>(
     Ok(session.into_cookie_value())
 }
 
+async fn finish_touch<T>(
+    session: Session,
+    mut write: crate::SessionWriteGuard,
+    delete_written: impl Future<Output = sqlx::Result<T>>,
+) -> crate::Result<Option<String>> {
+    if let Err(error) = write.finish() {
+        write.require_cleanup();
+        delete_written.await?;
+        write.confirm_removed();
+        return Err(error);
+    }
+    session.mark_persisted();
+    Ok(session.into_cookie_value())
+}
+
+fn touch_prefix_args(id: &str, session: &Session) -> crate::Result<(String, String, String)> {
+    let id_json = serde_json::to_string(id)?;
+    let expiry_json = serde_json::to_string(&session.expiry())?;
+    let expected_prefix = format!("{{\"id\":{id_json},\"expiry\":");
+    let new_prefix = format!("{expected_prefix}{expiry_json}");
+    Ok((expected_prefix, new_prefix, expiry_json))
+}
+
 // A duplicate identity must never overwrite another session, including when a
 // caller races a first insert or a rotated identity happens to collide.
 fn map_insert_error(error: sqlx::Error) -> crate::Error {
@@ -110,6 +134,13 @@ mod pg {
         );
         let insert = format!("INSERT INTO {table} (id, expires, session) VALUES ($1, $2, $3)");
         let update = format!("UPDATE {table} SET expires = $1, session = $2 WHERE id = $3");
+        let touch = format!(
+            "UPDATE {table} SET expires = $1, session = CASE \
+             WHEN starts_with(session, $2) AND strpos(substr(session, char_length($2) + 1), ',\"data\":') > 0 \
+             THEN $3 || substr(session, char_length($2) + strpos(substr(session, char_length($2) + 1), ',\"data\":')) \
+             ELSE jsonb_set(session::jsonb, '{{expiry}}', $4::jsonb, true)::text \
+             END WHERE id = $5"
+        );
         let delete_one = format!("DELETE FROM {table} WHERE id = $1");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
@@ -123,6 +154,7 @@ mod pg {
             load,
             insert,
             update,
+            touch,
             delete_one,
             clear,
             count,
@@ -325,6 +357,37 @@ mod pg {
             }
             let delete_sql = self.sql.delete_one.as_str();
             finish_save(session, revision, write, async {
+                sqlx::query(AssertSqlSafe(delete_sql))
+                    .bind(&id)
+                    .execute(&self.pool)
+                    .await
+            })
+            .await
+        }
+
+        async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+            if session.persistence_origin()?.as_deref() != Some(session.id()) {
+                return self.store_session(session).await;
+            }
+            let id = session.id().to_string();
+            let attempt = session.persistence_attempt()?;
+            let origin = attempt.origin;
+            let expires = expiry_unix(&session);
+            let (expected_prefix, new_prefix, expiry_json) = touch_prefix_args(&id, &session)?;
+            let write = session.begin_backend_write(&origin, true).await?;
+            let updated = sqlx::query(AssertSqlSafe(self.sql.touch.as_str()))
+                .bind(expires)
+                .bind(&expected_prefix)
+                .bind(&new_prefix)
+                .bind(&expiry_json)
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+            if updated.rows_affected() != 1 {
+                return Err(crate::SessionConflict.into());
+            }
+            let delete_sql = self.sql.delete_one.as_str();
+            finish_touch(session, write, async {
                 sqlx::query(AssertSqlSafe(delete_sql))
                     .bind(&id)
                     .execute(&self.pool)
@@ -572,6 +635,13 @@ mod sqlite {
         );
         let insert = format!("INSERT INTO {table} (id, expires, session) VALUES (?, ?, ?)");
         let update = format!("UPDATE {table} SET expires = ?, session = ? WHERE id = ?");
+        let touch = format!(
+            "UPDATE {table} SET expires = ?1, session = CASE \
+             WHEN substr(session, 1, length(?2)) = ?2 AND instr(substr(session, length(?2) + 1), ',\"data\":') > 0 \
+             THEN ?3 || substr(session, length(?2) + instr(substr(session, length(?2) + 1), ',\"data\":')) \
+             ELSE json_set(session, '$.expiry', json(?4)) \
+             END WHERE id = ?5"
+        );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
@@ -585,6 +655,7 @@ mod sqlite {
             load,
             insert,
             update,
+            touch,
             delete_one,
             clear,
             count,
@@ -754,6 +825,37 @@ mod sqlite {
             .await
         }
 
+        async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+            if session.persistence_origin()?.as_deref() != Some(session.id()) {
+                return self.store_session(session).await;
+            }
+            let id = session.id().to_string();
+            let attempt = session.persistence_attempt()?;
+            let origin = attempt.origin;
+            let expires = expiry_unix(&session);
+            let (expected_prefix, new_prefix, expiry_json) = touch_prefix_args(&id, &session)?;
+            let write = session.begin_backend_write(&origin, true).await?;
+            let updated = sqlx::query(AssertSqlSafe(self.sql.touch.as_str()))
+                .bind(expires)
+                .bind(&expected_prefix)
+                .bind(&new_prefix)
+                .bind(&expiry_json)
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+            if updated.rows_affected() != 1 {
+                return Err(crate::SessionConflict.into());
+            }
+            let delete_sql = self.sql.delete_one.as_str();
+            finish_touch(session, write, async {
+                sqlx::query(AssertSqlSafe(delete_sql))
+                    .bind(&id)
+                    .execute(&self.pool)
+                    .await
+            })
+            .await
+        }
+
         async fn destroy_session(&self, mut session: Session) -> Result {
             let deletion = session.begin_delete().await?;
             sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
@@ -913,6 +1015,13 @@ mod mysql {
         );
         let insert = format!("INSERT INTO {table} (id, expires, session) VALUES (?, ?, ?)");
         let update = format!("UPDATE {table} SET expires = ?, session = ? WHERE id = ?");
+        let touch = format!(
+            "UPDATE {table} SET expires = ?, session = CASE \
+             WHEN LEFT(session, CHAR_LENGTH(?)) = ? AND LOCATE(',\"data\":', session, CHAR_LENGTH(?) + 1) > 0 \
+             THEN CONCAT(?, SUBSTRING(session, LOCATE(',\"data\":', session, CHAR_LENGTH(?) + 1))) \
+             ELSE JSON_SET(session, '$.expiry', CAST(? AS JSON)) \
+             END WHERE id = ?"
+        );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
@@ -925,6 +1034,7 @@ mod mysql {
             load,
             insert,
             update,
+            touch,
             delete_one,
             clear,
             count,
@@ -1139,6 +1249,40 @@ mod mysql {
             }
             let delete_sql = self.sql.delete_one.as_str();
             finish_save(session, revision, write, async {
+                sqlx::query(AssertSqlSafe(delete_sql))
+                    .bind(&id)
+                    .execute(&self.pool)
+                    .await
+            })
+            .await
+        }
+
+        async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+            if session.persistence_origin()?.as_deref() != Some(session.id()) {
+                return self.store_session(session).await;
+            }
+            let id = session.id().to_string();
+            let attempt = session.persistence_attempt()?;
+            let origin = attempt.origin;
+            let expires = expiry_unix(&session);
+            let (expected_prefix, new_prefix, expiry_json) = touch_prefix_args(&id, &session)?;
+            let write = session.begin_backend_write(&origin, true).await?;
+            let updated = sqlx::query(AssertSqlSafe(self.sql.touch.as_str()))
+                .bind(expires)
+                .bind(&expected_prefix)
+                .bind(&expected_prefix)
+                .bind(&expected_prefix)
+                .bind(&new_prefix)
+                .bind(&expected_prefix)
+                .bind(&expiry_json)
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+            if updated.rows_affected() != 1 {
+                return Err(crate::SessionConflict.into());
+            }
+            let delete_sql = self.sql.delete_one.as_str();
+            finish_touch(session, write, async {
                 sqlx::query(AssertSqlSafe(delete_sql))
                     .bind(&id)
                     .execute(&self.pool)
