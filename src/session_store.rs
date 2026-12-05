@@ -55,6 +55,24 @@ pub trait SessionStore {
     /// authentication data. Client-side stores have no revocation state.
     async fn store_session(&self, session: Session) -> Result<Option<String>>;
 
+    /// Renews the persisted expiry metadata of an existing session without
+    /// overwriting its stored `data` map when supported by the backend.
+    ///
+    /// Sliding-expiration middleware that extends a session's lifetime on read-only
+    /// requests should call `touch_session` instead of [`Self::store_session`] when
+    /// only expiry metadata changed. Built-in server-side database and cache stores
+    /// (`SqlxPostgresStore`, `SqlxSqliteStore`, `SqlxMySqlStore`, `MongoDbStore`,
+    /// and `RedisStore`) update the backend TTL and serialized expiry in place,
+    /// avoiding full payload transfers and preventing stale read-only requests from
+    /// clobbering concurrent `data` writes.
+    ///
+    /// Fresh or rotated sessions automatically fall back to [`Self::store_session`].
+    /// A removed or superseded record returns [`SessionConflict`]. Unsaved `data`
+    /// mutations are neither written nor acknowledged by metadata-only touches.
+    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+        self.store_session(session).await
+    }
+
     /// Remove a session from the session store
     async fn destroy_session(&self, session: Session) -> Result;
 

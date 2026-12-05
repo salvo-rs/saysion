@@ -22,6 +22,64 @@ end
 redis.call('DEL', KEYS[1])
 return 1";
 const ROTATE_SHA1: &str = "94ebbed109a5abab6b98de9551d24221f3c4b67a";
+const TOUCH_LUA: &str = "\
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return 0
+end
+local ttl = tonumber(ARGV[3])
+if ttl < 0 then
+    redis.call('DEL', KEYS[1])
+    return 1
+end
+local prefix = ARGV[1]
+if string.sub(raw, 1, #prefix) ~= prefix then
+    return -1
+end
+local data_pos = string.find(raw, ',\"data\":', #prefix + 1, true)
+if not data_pos then
+    return -1
+end
+local updated = ARGV[2] .. string.sub(raw, data_pos)
+if ttl > 0 then
+    redis.call('SET', KEYS[1], updated, 'PX', ttl)
+else
+    redis.call('SET', KEYS[1], updated)
+end
+return 1";
+const TOUCH_SHA1: &str = "678d2cbc81eb0b0debed1cb7bdca34556df93100";
+
+async fn eval_touch(
+    conn: &mut ConnectionManager,
+    key: &str,
+    expected_prefix: &str,
+    new_prefix: &str,
+    ttl_ms: i64,
+) -> std::result::Result<i64, redis::RedisError> {
+    let result = redis::cmd("EVALSHA")
+        .arg(TOUCH_SHA1)
+        .arg(1)
+        .arg(key)
+        .arg(expected_prefix)
+        .arg(new_prefix)
+        .arg(ttl_ms)
+        .query_async(conn)
+        .await;
+    match result {
+        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+            redis::cmd("EVAL")
+                .arg(TOUCH_LUA)
+                .arg(1)
+                .arg(key)
+                .arg(expected_prefix)
+                .arg(new_prefix)
+                .arg(ttl_ms)
+                .query_async(conn)
+                .await
+        }
+        other => other,
+    }
+}
 
 async fn eval_rotate(
     conn: &mut ConnectionManager,
@@ -264,6 +322,57 @@ impl SessionStore for RedisStore {
         Ok(session.into_cookie_value())
     }
 
+    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+        if session.persistence_origin()?.as_deref() != Some(session.id()) {
+            return self.store_session(session).await;
+        }
+        let id = session.id().to_string();
+        tracing::debug!("touching session by id `{}`", id);
+        let attempt = session.persistence_attempt()?;
+        let origin = attempt.origin;
+        let ttl = match session.expiry() {
+            Some(_) => match session.expires_in() {
+                Some(ttl) => i64::try_from(ttl_millis(ttl)?)?,
+                None => -1,
+            },
+            None => 0,
+        };
+        let id_json = serde_json::to_string(&id)?;
+        let expiry_json = serde_json::to_string(&session.expiry())?;
+        let expected_prefix = format!("{{\"id\":{id_json},\"expiry\":");
+        let new_prefix = format!("{expected_prefix}{expiry_json}");
+        let mut write = session.begin_backend_write(&origin, true).await?;
+        let mut conn = self.conn.clone();
+        let touched = eval_touch(
+            &mut conn,
+            &self.key(&id),
+            &expected_prefix,
+            &new_prefix,
+            ttl,
+        )
+        .await?;
+        match touched {
+            0 => return Err(crate::SessionConflict.into()),
+            -1 => anyhow::bail!("stored Redis session has unrecognized JSON layout"),
+            _ => {}
+        }
+        if ttl < 0 {
+            if let Err(error) = write.finish() {
+                write.confirm_removed();
+                return Err(error);
+            }
+            return Ok(None);
+        }
+        if let Err(error) = write.finish() {
+            write.require_cleanup();
+            let _: () = conn.del(self.key(&id)).await?;
+            write.confirm_removed();
+            return Err(error);
+        }
+        session.mark_persisted();
+        Ok(session.into_cookie_value())
+    }
+
     async fn destroy_session(&self, mut session: Session) -> Result {
         tracing::debug!("destroying session by id `{}`", session.id());
         let deletion = session.begin_delete().await?;
@@ -340,12 +449,13 @@ mod tests {
 
         use crate::{RedisStore, Session, SessionConflict, SessionStore};
 
-        use super::{ROTATE_LUA, ROTATE_SHA1};
+        use super::{ROTATE_LUA, ROTATE_SHA1, TOUCH_LUA, TOUCH_SHA1};
 
         #[derive(Default)]
         struct MockState {
             kv: HashMap<Vec<u8>, Vec<u8>>,
-            script_cached: bool,
+            rotate_cached: bool,
+            touch_cached: bool,
             evalsha_calls: usize,
             eval_calls: usize,
             del_calls: usize,
@@ -395,6 +505,35 @@ mod tests {
                 state.kv.insert(new_key.clone(), payload.clone());
             }
             state.kv.remove(old_key);
+            b":1\r\n"
+        }
+
+        fn exec_touch(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
+            let key = &args[3];
+            let expected_prefix = &args[4];
+            let new_prefix = &args[5];
+            let ttl: i64 = std::str::from_utf8(&args[6]).unwrap().parse().unwrap();
+            let Some(raw) = state.kv.get(key) else {
+                return b":0\r\n";
+            };
+            if ttl < 0 {
+                state.kv.remove(key);
+                return b":1\r\n";
+            }
+            if !raw.starts_with(expected_prefix) {
+                return b":-1\r\n";
+            }
+            let tail = &raw[expected_prefix.len()..];
+            let Some(rel_pos) = tail
+                .windows(b",\"data\":".len())
+                .position(|w| w == b",\"data\":")
+            else {
+                return b":-1\r\n";
+            };
+            let mut updated = Vec::with_capacity(new_prefix.len() + tail.len() - rel_pos);
+            updated.extend_from_slice(new_prefix);
+            updated.extend_from_slice(&tail[rel_pos..]);
+            state.kv.insert(key.clone(), updated);
             b":1\r\n"
         }
 
@@ -454,19 +593,35 @@ mod tests {
                                     }
                                     "EVALSHA" => {
                                         s.evalsha_calls += 1;
-                                        assert_eq!(&args[1], ROTATE_SHA1.as_bytes());
-                                        if s.script_cached {
-                                            exec_rotate(&mut s, &args).to_vec()
+                                        if args[1] == ROTATE_SHA1.as_bytes() {
+                                            if s.rotate_cached {
+                                                exec_rotate(&mut s, &args).to_vec()
+                                            } else {
+                                                b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
+                                                    .to_vec()
+                                            }
+                                        } else if args[1] == TOUCH_SHA1.as_bytes() {
+                                            if s.touch_cached {
+                                                exec_touch(&mut s, &args).to_vec()
+                                            } else {
+                                                b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
+                                                    .to_vec()
+                                            }
                                         } else {
-                                            b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
-                                                .to_vec()
+                                            panic!("unexpected EVALSHA digest");
                                         }
                                     }
                                     "EVAL" => {
                                         s.eval_calls += 1;
-                                        assert_eq!(&args[1], ROTATE_LUA.as_bytes());
-                                        s.script_cached = true;
-                                        exec_rotate(&mut s, &args).to_vec()
+                                        if args[1] == ROTATE_LUA.as_bytes() {
+                                            s.rotate_cached = true;
+                                            exec_rotate(&mut s, &args).to_vec()
+                                        } else if args[1] == TOUCH_LUA.as_bytes() {
+                                            s.touch_cached = true;
+                                            exec_touch(&mut s, &args).to_vec()
+                                        } else {
+                                            panic!("unexpected EVAL script");
+                                        }
                                     }
                                     _ => b"+OK\r\n".to_vec(),
                                 }
@@ -565,6 +720,65 @@ mod tests {
             stale_rotating.regenerate();
             stale_rotating.set_expiry(past);
             let err = store.store_session(stale_rotating).await.unwrap_err();
+            assert!(err.downcast_ref::<SessionConflict>().is_some());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn touch_renews_expiry_without_clobbering_concurrent_data_updates() -> crate::Result {
+            let mock = spawn_mock_redis().await?;
+            let store = RedisStore::from_url(&mock.url).await?;
+
+            let mut seed = Session::new();
+            seed.insert("cart", vec!["book"])?;
+            seed.insert("nested_marker", r#"{"id":"x","data":{"inner":1}}"#)?;
+            seed.expire_in(Duration::from_secs(30));
+            let cookie = store.store_session(seed).await?.unwrap();
+
+            // Simulate two concurrent requests loading the same session:
+            // Request A writes new cart data; Request B is read-only with sliding expiry.
+            let mut writer = store.load_session(cookie.clone()).await?.unwrap();
+            let mut reader = store.load_session(cookie.clone()).await?.unwrap();
+
+            writer.insert("cart", vec!["book", "pen"])?;
+            assert!(store.store_session(writer).await?.is_none());
+
+            let extended = time::OffsetDateTime::now_utc() + Duration::from_secs(600);
+            reader.set_expiry(extended);
+            reader.insert("unsaved_local_draft", "ignore_me")?;
+            let local_observer = reader.clone();
+            assert!(store.touch_session(reader).await?.is_none());
+            // Unsaved data changes were neither persisted nor falsely acknowledged.
+            assert!(local_observer.data_changed());
+
+            let reloaded = store.load_session(cookie.clone()).await?.unwrap();
+            assert_eq!(reloaded.expiry(), Some(&extended));
+            assert_eq!(
+                reloaded.get::<Vec<String>>("cart"),
+                Some(vec!["book".to_owned(), "pen".to_owned()])
+            );
+            assert_eq!(
+                reloaded.get::<String>("nested_marker").as_deref(),
+                Some(r#"{"id":"x","data":{"inner":1}}"#)
+            );
+            assert_eq!(reloaded.get::<String>("unsaved_local_draft"), None);
+
+            // Second touch uses cached TOUCH_SHA1 without falling back to EVAL.
+            let mut second_touch = reloaded;
+            second_touch.expire_in(Duration::from_secs(900));
+            assert!(store.touch_session(second_touch).await?.is_none());
+            {
+                let s = mock.state.lock().unwrap();
+                assert_eq!(s.evalsha_calls, 2);
+                assert_eq!(s.eval_calls, 1);
+            }
+
+            // Touching a revoked session returns SessionConflict.
+            let to_destroy = store.load_session(cookie.clone()).await?.unwrap();
+            let mut stale_reader = store.load_session(cookie).await?.unwrap();
+            store.destroy_session(to_destroy).await?;
+            stale_reader.expire_in(Duration::from_secs(900));
+            let err = store.touch_session(stale_reader).await.unwrap_err();
             assert!(err.downcast_ref::<SessionConflict>().is_some());
             Ok(())
         }

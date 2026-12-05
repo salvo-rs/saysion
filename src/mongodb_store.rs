@@ -63,11 +63,38 @@ impl std::fmt::Debug for MongoDbStore {
 }
 
 #[derive(Serialize, Deserialize)]
+struct TouchedExpiry {
+    expiry: Option<time::OffsetDateTime>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct SessionDoc {
     #[serde(rename = "_id")]
     id: String,
     expires_at: Option<BsonDateTime>,
     session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    touched: Option<TouchedExpiry>,
+}
+
+fn decode_session_doc(doc: &SessionDoc, cookie_value: &str) -> Result<Option<Session>> {
+    match &doc.touched {
+        None => serde_json::from_str::<Session>(&doc.session)?.validate_loaded(cookie_value),
+        Some(touched) => match touched.expiry {
+            Some(expiry) => {
+                let mut parsed = serde_json::from_str::<Session>(&doc.session)?;
+                parsed.set_expiry(expiry);
+                parsed.validate_loaded(cookie_value)
+            }
+            None => {
+                let mut value: serde_json::Value = serde_json::from_str(&doc.session)?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("expiry".to_owned(), serde_json::Value::Null);
+                }
+                serde_json::from_value::<Session>(value)?.validate_loaded(cookie_value)
+            }
+        },
+    }
 }
 
 impl MongoDbStore {
@@ -135,7 +162,7 @@ impl SessionStore for MongoDbStore {
             .await?;
         match found {
             None => Ok(None),
-            Some(d) => serde_json::from_str::<Session>(&d.session)?.validate_loaded(&cookie_value),
+            Some(d) => decode_session_doc(&d, &cookie_value),
         }
     }
 
@@ -153,6 +180,7 @@ impl SessionStore for MongoDbStore {
             id: id.clone(),
             expires_at,
             session: json,
+            touched: None,
         };
         let mut write = session.begin_backend_write(&origin, true).await?;
         if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != id) {
@@ -189,6 +217,39 @@ impl SessionStore for MongoDbStore {
         }
         session.mark_persisted();
         session.acknowledge_revision(revision);
+        Ok(session.into_cookie_value())
+    }
+
+    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+        if session.persistence_origin()?.as_deref() != Some(session.id()) {
+            return self.store_session(session).await;
+        }
+        let id = session.id().to_string();
+        tracing::debug!("touching session by id `{}`", id);
+        let attempt = session.persistence_attempt()?;
+        let origin = attempt.origin;
+        let expires_at = session.expiry().map(expiry_datetime);
+        let touched = mongodb::bson::to_bson(&TouchedExpiry {
+            expiry: session.expiry().copied(),
+        })?;
+        let mut write = session.begin_backend_write(&origin, true).await?;
+        let result = self
+            .coll()
+            .update_one(
+                doc! { "_id": &id },
+                doc! { "$set": { "expires_at": expires_at, "touched": touched } },
+            )
+            .await?;
+        if result.matched_count != 1 {
+            return Err(crate::SessionConflict.into());
+        }
+        if let Err(error) = write.finish() {
+            write.require_cleanup();
+            self.coll().delete_one(doc! { "_id": &id }).await?;
+            write.confirm_removed();
+            return Err(error);
+        }
+        session.mark_persisted();
         Ok(session.into_cookie_value())
     }
 
@@ -257,5 +318,47 @@ mod tests {
         let filter = lookup_filter("session-id", &time::OffsetDateTime::UNIX_EPOCH);
         assert_eq!(filter.get_str("_id").unwrap(), "session-id");
         assert!(filter.get_array("$or").is_ok());
+    }
+
+    #[test]
+    fn decode_session_doc_applies_touched_expiry_without_clobbering_data() -> Result {
+        let mut original = Session::new();
+        original.insert("cart", vec!["item-a", "item-b"])?;
+        original.expire_in(std::time::Duration::from_secs(60));
+        let json = serde_json::to_string(&original)?;
+        let id = original.id().to_owned();
+        let cookie = original.into_cookie_value().unwrap();
+
+        let extended = time::OffsetDateTime::now_utc() + std::time::Duration::from_millis(300_123);
+        let touched_some = SessionDoc {
+            id: id.clone(),
+            expires_at: Some(expiry_datetime(&extended)),
+            session: json.clone(),
+            touched: Some(TouchedExpiry {
+                expiry: Some(extended),
+            }),
+        };
+        let loaded = decode_session_doc(&touched_some, &cookie)?.unwrap();
+        assert_eq!(loaded.expiry(), Some(&extended));
+        assert_eq!(
+            loaded.get::<Vec<String>>("cart"),
+            Some(vec!["item-a".to_owned(), "item-b".to_owned()])
+        );
+        assert!(!loaded.data_changed());
+
+        let touched_none = SessionDoc {
+            id,
+            expires_at: None,
+            session: json,
+            touched: Some(TouchedExpiry { expiry: None }),
+        };
+        let loaded_permanent = decode_session_doc(&touched_none, &cookie)?.unwrap();
+        assert_eq!(loaded_permanent.expiry(), None);
+        assert_eq!(
+            loaded_permanent.get::<Vec<String>>("cart"),
+            Some(vec!["item-a".to_owned(), "item-b".to_owned()])
+        );
+        assert!(!loaded_permanent.data_changed());
+        Ok(())
     }
 }

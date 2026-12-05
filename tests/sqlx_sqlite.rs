@@ -227,3 +227,90 @@ async fn sqlite_reuses_not_null_shorthand_partial_index_and_serializes_alias_mig
     assert_eq!(index_row?.0, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_touch_session_renews_expiry_without_overwriting_concurrent_data() -> saysion::Result
+{
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    let store = SqlxSqliteStore::new(pool.clone());
+    store.migrate().await?;
+
+    // Fresh session passed to touch_session falls back to store_session.
+    let mut initial = Session::new();
+    initial.insert("cart", vec!["keyboard"])?;
+    initial.insert("tricky", "a,\"data\":{\"fake\":true}\0b")?;
+    initial.expire_in(Duration::from_secs(30));
+    let cookie = store.touch_session(initial).await?.unwrap();
+
+    // Writer updates `cart` while stale reader only extends sliding expiry.
+    let mut writer = store.load_session(cookie.clone()).await?.unwrap();
+    let mut stale_reader = store.load_session(cookie.clone()).await?.unwrap();
+
+    writer.insert("cart", vec!["keyboard", "mouse"])?;
+    assert!(store.store_session(writer).await?.is_none());
+
+    let new_expiry = saysion::time::OffsetDateTime::now_utc() + Duration::from_secs(600);
+    stale_reader.set_expiry(new_expiry);
+    stale_reader.insert("unsaved_local", 123)?;
+    let observer = stale_reader.clone();
+    assert!(store.touch_session(stale_reader).await?.is_none());
+    assert!(observer.data_changed());
+
+    let loaded = store.load_session(cookie.clone()).await?.unwrap();
+    assert_eq!(loaded.expiry(), Some(&new_expiry));
+    assert_eq!(
+        loaded.get::<Vec<String>>("cart"),
+        Some(vec!["keyboard".to_owned(), "mouse".to_owned()])
+    );
+    assert_eq!(
+        loaded.get::<String>("tricky").as_deref(),
+        Some("a,\"data\":{\"fake\":true}\0b")
+    );
+    assert_eq!(loaded.get::<i32>("unsaved_local"), None);
+
+    // Fallback branch: reordered JSON keys written externally still update cleanly via json_set.
+    let id = Session::id_from_cookie_value(&cookie)?;
+    let reordered = serde_json::json!({
+        "data": { "cart": "[\"keyboard\",\"mouse\",\"monitor\"]" },
+        "expiry": null,
+        "id": id,
+    })
+    .to_string();
+    sqlx::query("UPDATE saysion_sessions SET session = ?, expires = NULL WHERE id = ?")
+        .bind(&reordered)
+        .bind(&id)
+        .execute(&pool)
+        .await?;
+    let mut from_reordered = store.load_session(cookie.clone()).await?.unwrap();
+    let fallback_expiry = saysion::time::OffsetDateTime::now_utc() + Duration::from_secs(900);
+    from_reordered.set_expiry(fallback_expiry);
+    assert!(store.touch_session(from_reordered).await?.is_none());
+    let after_fallback = store.load_session(cookie.clone()).await?.unwrap();
+    assert_eq!(after_fallback.expiry(), Some(&fallback_expiry));
+    assert_eq!(
+        after_fallback.get::<Vec<String>>("cart"),
+        Some(vec![
+            "keyboard".to_owned(),
+            "mouse".to_owned(),
+            "monitor".to_owned()
+        ])
+    );
+
+    // Rotated session passed to touch_session falls back to atomic rotation.
+    let mut rotating = after_fallback;
+    rotating.regenerate();
+    let rotated_cookie = store.touch_session(rotating).await?.unwrap();
+    assert!(store.load_session(cookie).await?.is_none());
+
+    // Revoked session returns SessionConflict on touch_session.
+    let to_destroy = store.load_session(rotated_cookie.clone()).await?.unwrap();
+    let mut revoked_reader = store.load_session(rotated_cookie).await?.unwrap();
+    store.destroy_session(to_destroy).await?;
+    revoked_reader.expire_in(Duration::from_secs(300));
+    let err = store.touch_session(revoked_reader).await.unwrap_err();
+    assert!(err.downcast_ref::<saysion::SessionConflict>().is_some());
+    Ok(())
+}
