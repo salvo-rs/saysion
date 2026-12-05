@@ -512,8 +512,9 @@ mod tests {
 
             // 2. Loaded session saved with past expiry acknowledges revision on first
             // removal and returns SessionConflict if already removed.
-            let mut live = Session::new();
-            let cookie = store.store_session(live.clone()).await?.unwrap();
+            let original = Session::new();
+            let mut live = original.clone();
+            let cookie = store.store_session(original).await?.unwrap();
             let stale = store.load_session(cookie).await?.unwrap();
             let observer = live.clone();
             live.insert("updated", true)?;
