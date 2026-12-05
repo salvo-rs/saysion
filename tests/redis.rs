@@ -111,9 +111,10 @@ async fn redis_expired_write_removes_key_instead_of_persisting_it() {
         .await
         .unwrap()
         .with_prefix(&prefix);
-    let mut session = Session::new();
-    let key = format!("{}{}", prefix, session.id());
-    let cookie = store.store_session(session.clone()).await.unwrap().unwrap();
+    let original = Session::new();
+    let key = format!("{}{}", prefix, original.id());
+    let mut session = original.clone();
+    let cookie = store.store_session(original).await.unwrap().unwrap();
     let mut stale = store.load_session(cookie).await.unwrap().unwrap();
     let observer = session.clone();
     session.insert("updated", true).unwrap();
