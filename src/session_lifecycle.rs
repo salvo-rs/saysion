@@ -1,39 +1,41 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
 
 use async_lock::{Mutex, MutexGuardArc};
 
-use crate::{Result, SessionConflict};
+use crate::{Result, SessionConflict, session::SessionShared};
 
 #[derive(Default)]
 struct WriteState {
     uncertain: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Lifecycle {
-    state: Arc<Mutex<WriteState>>,
+    state: OnceLock<Arc<Mutex<WriteState>>>,
 }
 
 impl Lifecycle {
+    fn lock_target(&self) -> &Arc<Mutex<WriteState>> {
+        self.state
+            .get_or_init(|| Arc::new(Mutex::new(WriteState::default())))
+    }
+
     pub(crate) async fn write(
         &self,
-        destroyed: Arc<AtomicBool>,
+        shared: Arc<SessionShared>,
         receipt: Option<Arc<()>>,
         uncertain_on_drop: bool,
     ) -> Result<SessionWriteGuard> {
-        let state = self.state.lock_arc().await;
+        let state = self.lock_target().lock_arc().await;
         if state.uncertain {
             return Err(uncertain_write());
         }
-        if destroyed.load(Ordering::Acquire) {
+        if shared.destroy.load(Ordering::Acquire) {
             return Err(SessionConflict.into());
         }
         Ok(SessionWriteGuard {
             state,
-            destroyed,
+            shared,
             receipt,
             uncertain_on_drop,
             settled: false,
@@ -41,7 +43,7 @@ impl Lifecycle {
     }
 
     pub(crate) async fn delete(&self) -> Result<SessionDeleteGuard> {
-        let state = self.state.lock_arc().await;
+        let state = self.lock_target().lock_arc().await;
         if state.uncertain {
             return Err(uncertain_write());
         }
@@ -73,7 +75,7 @@ fn uncertain_write() -> crate::Error {
 #[must_use = "hold the write guard through backend I/O and confirmed completion"]
 pub struct SessionWriteGuard {
     state: MutexGuardArc<WriteState>,
-    destroyed: Arc<AtomicBool>,
+    shared: Arc<SessionShared>,
     receipt: Option<Arc<()>>,
     uncertain_on_drop: bool,
     settled: bool,
@@ -86,7 +88,7 @@ impl SessionWriteGuard {
     /// this is true, before completing the guarded save. Do not issue a cookie
     /// for that target. Coordinated deletion waits until this guard is released.
     pub fn is_destroyed(&self) -> bool {
-        self.destroyed.load(Ordering::Acquire)
+        self.shared.destroy.load(Ordering::Acquire)
     }
 
     pub(crate) fn matches(&self, receipt: &Arc<()>) -> bool {
