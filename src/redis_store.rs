@@ -9,6 +9,51 @@ use crate::{Result, Session, SessionStore, async_trait};
 
 const DEFAULT_PREFIX: &str = "saysion/";
 const SCAN_BATCH_SIZE: usize = 256;
+const ROTATE_LUA: &str = "\
+if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
+    return 0
+end
+local ttl = tonumber(ARGV[2])
+if ttl > 0 then
+    redis.call('SET', KEYS[2], ARGV[1], 'PX', ttl)
+elseif ttl == 0 then
+    redis.call('SET', KEYS[2], ARGV[1])
+end
+redis.call('DEL', KEYS[1])
+return 1";
+const ROTATE_SHA1: &str = "94ebbed109a5abab6b98de9551d24221f3c4b67a";
+
+async fn eval_rotate(
+    conn: &mut ConnectionManager,
+    old_key: &str,
+    new_key: &str,
+    json: &str,
+    ttl_ms: i64,
+) -> std::result::Result<i64, redis::RedisError> {
+    let result = redis::cmd("EVALSHA")
+        .arg(ROTATE_SHA1)
+        .arg(2)
+        .arg(old_key)
+        .arg(new_key)
+        .arg(json)
+        .arg(ttl_ms)
+        .query_async(conn)
+        .await;
+    match result {
+        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+            redis::cmd("EVAL")
+                .arg(ROTATE_LUA)
+                .arg(2)
+                .arg(old_key)
+                .arg(new_key)
+                .arg(json)
+                .arg(ttl_ms)
+                .query_async(conn)
+                .await
+        }
+        other => other,
+    }
+}
 
 fn prefix_pattern(prefix: &str) -> String {
     let mut pattern = String::with_capacity(prefix.len() + 1);
@@ -145,42 +190,26 @@ impl SessionStore for RedisStore {
         let mut conn = self.conn.clone();
         if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != id) {
             let ttl = match session.expiry() {
-                Some(_) => {
-                    let Some(ttl) = session.expires_in() else {
-                        // Expired rotations revoke the source without creating
-                        // a permanent replacement for an already-expired session.
-                        let _: () = conn.del(self.key(old_id)).await?;
-                        write.finish()?;
-                        return Ok(None);
-                    };
-                    ttl_millis(ttl)?
-                }
+                // Expired rotations still verify the source and target atomically
+                // and revoke the source without creating a replacement record.
+                Some(_) => match session.expires_in() {
+                    Some(ttl) => i64::try_from(ttl_millis(ttl)?)?,
+                    None => -1,
+                },
                 None => 0,
             };
-            let rotated: i64 = redis::cmd("EVAL")
-                .arg(
-                    r#"
-                    if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
-                        return 0
-                    end
-                    if tonumber(ARGV[2]) > 0 then
-                        redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[2])
-                    else
-                        redis.call('SET', KEYS[2], ARGV[1])
-                    end
-                    redis.call('DEL', KEYS[1])
-                    return 1
-                "#,
-                )
-                .arg(2)
-                .arg(self.key(old_id))
-                .arg(self.key(&id))
-                .arg(&json)
-                .arg(ttl)
-                .query_async(&mut conn)
-                .await?;
+            let rotated =
+                eval_rotate(&mut conn, &self.key(old_id), &self.key(&id), &json, ttl).await?;
             if rotated == 0 {
                 return Err(crate::SessionConflict.into());
+            }
+            if ttl < 0 {
+                if let Err(error) = write.finish() {
+                    write.confirm_removed();
+                    return Err(error);
+                }
+                session.acknowledge_revision(revision);
+                return Ok(None);
             }
             if let Err(error) = write.finish() {
                 write.require_cleanup();
@@ -192,14 +221,29 @@ impl SessionStore for RedisStore {
             session.acknowledge_revision(revision);
             return Ok(session.into_cookie_value());
         }
-        let mut command = redis::cmd("SET");
-        command.arg(self.key(&id)).arg(&json);
         let ttl = session.expires_in();
         if session.expiry().is_some() && ttl.is_none() {
-            let _: () = conn.del(self.key(&id)).await?;
-            write.finish()?;
+            if origin.is_some() {
+                let removed: usize = conn.del(self.key(&id)).await?;
+                if removed == 0 {
+                    return Err(crate::SessionConflict.into());
+                }
+                write.finish()?;
+            } else {
+                let exists: bool = conn.exists(self.key(&id)).await?;
+                if exists {
+                    return Err(crate::SessionConflict.into());
+                }
+                if let Err(error) = write.finish() {
+                    write.confirm_removed();
+                    return Err(error);
+                }
+            }
+            session.acknowledge_revision(revision);
             return Ok(None);
         }
+        let mut command = redis::cmd("SET");
+        command.arg(self.key(&id)).arg(&json);
         if let Some(ttl) = ttl {
             let millis = ttl_millis(ttl)?;
             command.arg("PX").arg(millis);
@@ -283,5 +327,245 @@ mod tests {
         assert_eq!(prefix_pattern(r"app*?[]\/"), r"app\*\?\[\]\\/*");
         assert_eq!(prefix_pattern("plain/"), "plain/*");
         assert_eq!(prefix_pattern(""), "*");
+    }
+
+    mod mock_resp {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::task::JoinHandle;
+
+        use crate::{RedisStore, Session, SessionConflict, SessionStore};
+
+        use super::{ROTATE_LUA, ROTATE_SHA1};
+
+        #[derive(Default)]
+        struct MockState {
+            kv: HashMap<Vec<u8>, Vec<u8>>,
+            script_cached: bool,
+            evalsha_calls: usize,
+            eval_calls: usize,
+            del_calls: usize,
+        }
+
+        struct MockRedis {
+            url: String,
+            state: Arc<Mutex<MockState>>,
+            task: JoinHandle<()>,
+        }
+
+        impl Drop for MockRedis {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        async fn read_command(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<Vec<u8>>> {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            let count: usize = line.trim().strip_prefix('*').unwrap().parse().unwrap();
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                line.clear();
+                reader.read_line(&mut line).await?;
+                let size: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
+                let mut arg = vec![0; size];
+                reader.read_exact(&mut arg).await?;
+                let mut crlf = [0; 2];
+                reader.read_exact(&mut crlf).await?;
+                args.push(arg);
+            }
+            Ok(args)
+        }
+
+        fn exec_rotate(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
+            let old_key = &args[3];
+            let new_key = &args[4];
+            let payload = &args[5];
+            let ttl: i64 = std::str::from_utf8(&args[6]).unwrap().parse().unwrap();
+            if !state.kv.contains_key(old_key) || state.kv.contains_key(new_key) {
+                return b":0\r\n";
+            }
+            if ttl >= 0 {
+                state.kv.insert(new_key.clone(), payload.clone());
+            }
+            state.kv.remove(old_key);
+            b":1\r\n"
+        }
+
+        async fn spawn_mock_redis() -> std::io::Result<MockRedis> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("redis://{}", listener.local_addr()?);
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let shared = state.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let state = shared.clone();
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(socket);
+                        while let Ok(args) = read_command(&mut reader).await {
+                            let cmd = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+                            let reply: Vec<u8> = {
+                                let mut s = state.lock().unwrap();
+                                match cmd.as_str() {
+                                    "SET" => {
+                                        let key = args[1].clone();
+                                        let val = args[2].clone();
+                                        let upper: Vec<String> = args[3..]
+                                            .iter()
+                                            .map(|a| {
+                                                String::from_utf8_lossy(a).to_ascii_uppercase()
+                                            })
+                                            .collect();
+                                        let nx = upper.iter().any(|a| a == "NX");
+                                        let xx = upper.iter().any(|a| a == "XX");
+                                        if (nx && s.kv.contains_key(&key))
+                                            || (xx && !s.kv.contains_key(&key))
+                                        {
+                                            b"$-1\r\n".to_vec()
+                                        } else {
+                                            s.kv.insert(key, val);
+                                            b"+OK\r\n".to_vec()
+                                        }
+                                    }
+                                    "GET" => match s.kv.get(&args[1]) {
+                                        Some(val) => {
+                                            let mut out =
+                                                format!("${}\r\n", val.len()).into_bytes();
+                                            out.extend_from_slice(val);
+                                            out.extend_from_slice(b"\r\n");
+                                            out
+                                        }
+                                        None => b"$-1\r\n".to_vec(),
+                                    },
+                                    "DEL" => {
+                                        s.del_calls += 1;
+                                        let removed = usize::from(s.kv.remove(&args[1]).is_some());
+                                        format!(":{removed}\r\n").into_bytes()
+                                    }
+                                    "EXISTS" => {
+                                        let exists = usize::from(s.kv.contains_key(&args[1]));
+                                        format!(":{exists}\r\n").into_bytes()
+                                    }
+                                    "EVALSHA" => {
+                                        s.evalsha_calls += 1;
+                                        assert_eq!(&args[1], ROTATE_SHA1.as_bytes());
+                                        if s.script_cached {
+                                            exec_rotate(&mut s, &args).to_vec()
+                                        } else {
+                                            b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
+                                                .to_vec()
+                                        }
+                                    }
+                                    "EVAL" => {
+                                        s.eval_calls += 1;
+                                        assert_eq!(&args[1], ROTATE_LUA.as_bytes());
+                                        s.script_cached = true;
+                                        exec_rotate(&mut s, &args).to_vec()
+                                    }
+                                    _ => b"+OK\r\n".to_vec(),
+                                }
+                            };
+                            if reader.get_mut().write_all(&reply).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            Ok(MockRedis { url, state, task })
+        }
+
+        #[tokio::test]
+        async fn expired_saves_preserve_conflict_and_revision_contracts() -> crate::Result {
+            let mock = spawn_mock_redis().await?;
+            let store = RedisStore::from_url(&mock.url).await?;
+            let past = time::OffsetDateTime::now_utc() - Duration::from_secs(5);
+
+            // 1. Fresh already-expired session must not DEL an unowned colliding key,
+            // and when uncollided it must acknowledge its revision cleanly.
+            let mut colliding = Session::new();
+            let colliding_key = format!("saysion/{}", colliding.id()).into_bytes();
+            mock.state
+                .lock()
+                .unwrap()
+                .kv
+                .insert(colliding_key.clone(), b"existing".to_vec());
+            colliding.set_expiry(past);
+            let err = store.store_session(colliding).await.unwrap_err();
+            assert!(err.downcast_ref::<SessionConflict>().is_some());
+            assert_eq!(mock.state.lock().unwrap().del_calls, 0);
+            assert!(mock.state.lock().unwrap().kv.contains_key(&colliding_key));
+
+            let mut fresh_expired = Session::new();
+            fresh_expired.insert("k", 1)?;
+            let observer = fresh_expired.clone();
+            fresh_expired.set_expiry(past);
+            assert!(store.store_session(fresh_expired).await?.is_none());
+            assert!(!observer.data_changed());
+            assert_eq!(mock.state.lock().unwrap().del_calls, 0);
+
+            // 2. Loaded session saved with past expiry acknowledges revision on first
+            // removal and returns SessionConflict if already removed.
+            let mut live = Session::new();
+            let cookie = store.store_session(live.clone()).await?.unwrap();
+            let stale = store.load_session(cookie).await?.unwrap();
+            let observer = live.clone();
+            live.insert("updated", true)?;
+            live.set_expiry(past);
+            assert!(store.store_session(live).await?.is_none());
+            assert!(!observer.data_changed());
+
+            let mut stale = stale;
+            stale.set_expiry(past);
+            let err = store.store_session(stale).await.unwrap_err();
+            assert!(err.downcast_ref::<SessionConflict>().is_some());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn rotation_caches_evalsha_and_validates_expired_rotations() -> crate::Result {
+            let mock = spawn_mock_redis().await?;
+            let store = RedisStore::from_url(&mock.url).await?;
+            let past = time::OffsetDateTime::now_utc() - Duration::from_secs(5);
+
+            // First rotation triggers EVALSHA -> NOSCRIPT -> EVAL, caching the script.
+            let first_cookie = store.store_session(Session::new()).await?.unwrap();
+            let mut first = store.load_session(first_cookie).await?.unwrap();
+            first.regenerate();
+            let second_cookie = store.store_session(first).await?.unwrap();
+            {
+                let s = mock.state.lock().unwrap();
+                assert_eq!(s.evalsha_calls, 1);
+                assert_eq!(s.eval_calls, 1);
+            }
+
+            // Second rotation (expired) uses cached EVALSHA directly without EVAL,
+            // deletes the source, acknowledges data, and rejects stale replays.
+            let mut rotating = store.load_session(second_cookie.clone()).await?.unwrap();
+            let mut stale_rotating = store.load_session(second_cookie).await?.unwrap();
+            let observer = rotating.clone();
+            rotating.insert("step", 2)?;
+            rotating.regenerate();
+            rotating.set_expiry(past);
+            assert!(store.store_session(rotating).await?.is_none());
+            assert!(!observer.data_changed());
+            {
+                let s = mock.state.lock().unwrap();
+                assert_eq!(s.evalsha_calls, 2);
+                assert_eq!(s.eval_calls, 1);
+            }
+
+            stale_rotating.regenerate();
+            stale_rotating.set_expiry(past);
+            let err = store.store_session(stale_rotating).await.unwrap_err();
+            assert!(err.downcast_ref::<SessionConflict>().is_some());
+            Ok(())
+        }
     }
 }
