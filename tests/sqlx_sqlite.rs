@@ -173,3 +173,57 @@ async fn sqlite_failed_save_keeps_changes_pending() -> saysion::Result {
     assert!(observer.data_changed());
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_reuses_not_null_shorthand_partial_index_and_serializes_alias_migrations()
+-> saysion::Result {
+    // 1. Existing partial index using SQLite's `WHERE expires NOT NULL` shorthand is reused.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::query(
+        "CREATE TABLE saysion_sessions (id TEXT PRIMARY KEY NOT NULL, expires INTEGER, session TEXT NOT NULL)",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX custom_expiry_idx ON saysion_sessions (expires, id) WHERE expires NOT NULL",
+    )
+    .execute(&pool)
+    .await?;
+    let store = SqlxSqliteStore::new(pool.clone());
+    store.migrate().await?;
+    let (index_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'saysion_sessions' AND sql IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(index_count, 1);
+
+    // 2. Concurrent migrations using qualified and unqualified aliases create one index.
+    let db_path =
+        std::env::temp_dir().join(format!("saysion_mig_{:016x}.sqlite", rand::random::<u64>()));
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .busy_timeout(Duration::from_secs(5));
+    let shared_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await?;
+    let unqualified = SqlxSqliteStore::new(shared_pool.clone()).with_table("sessions");
+    let qualified = SqlxSqliteStore::new(shared_pool.clone()).with_table("main.sessions");
+    let mig_outcome = tokio::join!(unqualified.migrate(), qualified.migrate());
+    let index_row: Result<(i64,), _> = sqlx::query_as(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'sessions' AND sql IS NOT NULL",
+    )
+    .fetch_one(&shared_pool)
+    .await;
+    shared_pool.close().await;
+    let _ = std::fs::remove_file(&db_path);
+    mig_outcome.0?;
+    mig_outcome.1?;
+    assert_eq!(index_row?.0, 1);
+    Ok(())
+}

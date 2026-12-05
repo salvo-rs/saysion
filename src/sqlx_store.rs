@@ -14,6 +14,8 @@
 //!
 //! Before first use call `migrate()` once to create the table.
 
+use std::sync::Arc;
+
 use sqlx::{AssertSqlSafe, SqlSafeStr};
 use time::OffsetDateTime;
 
@@ -21,6 +23,17 @@ use crate::Session;
 
 const DEFAULT_CLEANUP_BATCH_SIZE: u32 = 1_000;
 const MAX_CLEANUP_BATCH_SIZE: u32 = 10_000;
+
+struct PrebuiltSql {
+    table: String,
+    load: String,
+    insert: String,
+    update: String,
+    delete_one: String,
+    clear: String,
+    count: String,
+    cleanup: String,
+}
 
 fn cleanup_limit(limit: u32) -> crate::Result<i64> {
     anyhow::ensure!(
@@ -91,11 +104,46 @@ mod pg {
 
     use crate::{Result, Session, SessionStore, async_trait};
 
+    fn build_sql(table: String) -> Arc<PrebuiltSql> {
+        let load = format!(
+            "SELECT session FROM {table} WHERE id = $1 AND (expires IS NULL OR expires >= $2)"
+        );
+        let insert = format!("INSERT INTO {table} (id, expires, session) VALUES ($1, $2, $3)");
+        let update = format!("UPDATE {table} SET expires = $1, session = $2 WHERE id = $3");
+        let delete_one = format!("DELETE FROM {table} WHERE id = $1");
+        let clear = format!("DELETE FROM {table}");
+        let count = format!("SELECT COUNT(*) FROM {table}");
+        let cleanup = format!(
+            "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < $1 \
+             AND id IN (SELECT id FROM {table} WHERE expires IS NOT NULL AND expires < $1 \
+             ORDER BY expires, id LIMIT $2)"
+        );
+        Arc::new(PrebuiltSql {
+            table,
+            load,
+            insert,
+            update,
+            delete_one,
+            clear,
+            count,
+            cleanup,
+        })
+    }
+
     /// PostgreSQL-backed session store.
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub struct SqlxPostgresStore {
         pool: PgPool,
-        table: String,
+        sql: Arc<PrebuiltSql>,
+    }
+
+    impl std::fmt::Debug for SqlxPostgresStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SqlxPostgresStore")
+                .field("pool", &self.pool)
+                .field("table", &self.sql.table)
+                .finish()
+        }
     }
 
     impl SqlxPostgresStore {
@@ -103,7 +151,7 @@ mod pg {
         pub fn new(pool: PgPool) -> Self {
             Self {
                 pool,
-                table: "saysion_sessions".to_string(),
+                sql: build_sql("saysion_sessions".to_string()),
             }
         }
 
@@ -117,7 +165,7 @@ mod pg {
         /// String literals work directly. For a name from trusted application
         /// configuration, use [`sqlx::AssertSqlSafe`] after validating it.
         pub fn with_table(mut self, table: impl SqlSafeStr) -> Self {
-            self.table = table.into_sql_str().as_str().to_owned();
+            self.sql = build_sql(table.into_sql_str().as_str().to_owned());
             self
         }
 
@@ -126,6 +174,7 @@ mod pg {
         /// Concurrent migrations in the same database are serialized through a
         /// transaction-scoped advisory lock, including table and index creation.
         pub async fn migrate(&self) -> Result {
+            let table = &self.sql.table;
             let mut transaction = self.pool.begin().await?;
             // Use one database-local lock for all saysion DDL. This also covers
             // differently quoted or schema-qualified names for the same table,
@@ -140,8 +189,7 @@ mod pg {
                     id TEXT PRIMARY KEY NOT NULL, \
                     expires BIGINT NULL, \
                     session TEXT NOT NULL\
-                )",
-                table = self.table
+                )"
             );
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&mut *transaction)
@@ -165,14 +213,14 @@ mod pg {
                  AND (i.indpred IS NULL OR \
                       pg_get_expr(i.indpred, i.indrelid) = '(expires IS NOT NULL)'))",
             )
-            .bind(&self.table)
+            .bind(table)
             .fetch_one(&mut *transaction)
             .await?;
             if !indexed {
                 let sql = format!(
                     "CREATE INDEX IF NOT EXISTS {} ON {} (expires, id) WHERE expires IS NOT NULL",
-                    expiry_index_name(&self.table),
-                    self.table
+                    expiry_index_name(table),
+                    table
                 );
                 sqlx::query(AssertSqlSafe(sql))
                     .execute(&mut *transaction)
@@ -198,13 +246,7 @@ mod pg {
         /// delete statement; callers control scheduling of subsequent batches.
         pub async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
             let limit = cleanup_limit(limit)?;
-            let sql = format!(
-                "DELETE FROM {0} WHERE expires IS NOT NULL AND expires < $1 \
-                 AND id IN (SELECT id FROM {0} WHERE expires IS NOT NULL AND expires < $1 \
-                 ORDER BY expires, id LIMIT $2)",
-                self.table
-            );
-            Ok(sqlx::query(AssertSqlSafe(sql))
+            Ok(sqlx::query(AssertSqlSafe(self.sql.cleanup.as_str()))
                 .bind(now_unix())
                 .bind(limit)
                 .execute(&self.pool)
@@ -214,8 +256,7 @@ mod pg {
 
         /// Returns the number of stored sessions.
         pub async fn count(&self) -> Result<i64> {
-            let sql = format!("SELECT COUNT(*) FROM {}", self.table);
-            let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(sql))
+            let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(self.sql.count.as_str()))
                 .fetch_one(&self.pool)
                 .await?;
             Ok(n)
@@ -226,11 +267,7 @@ mod pg {
     impl SessionStore for SqlxPostgresStore {
         async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
             let id = Session::id_from_cookie_value(&cookie_value)?;
-            let sql = format!(
-                "SELECT session FROM {} WHERE id = $1 AND (expires IS NULL OR expires >= $2)",
-                self.table
-            );
-            let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(sql))
+            let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(self.sql.load.as_str()))
                 .bind(&id)
                 .bind(now_unix())
                 .fetch_optional(&self.pool)
@@ -250,19 +287,14 @@ mod pg {
             let write = session.begin_backend_write(&origin, true).await?;
             if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                 let mut tx = self.pool.begin().await?;
-                let delete = format!("DELETE FROM {} WHERE id = $1", self.table);
-                let removed = sqlx::query(AssertSqlSafe(delete))
+                let removed = sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
                     .bind(origin)
                     .execute(&mut *tx)
                     .await?;
                 if removed.rows_affected() != 1 {
                     return Err(crate::SessionConflict.into());
                 }
-                let insert = format!(
-                    "INSERT INTO {} (id, expires, session) VALUES ($1, $2, $3)",
-                    self.table
-                );
-                sqlx::query(AssertSqlSafe(insert))
+                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
                     .bind(&id)
                     .bind(expires)
                     .bind(&json)
@@ -273,11 +305,7 @@ mod pg {
             } else if origin.is_some() {
                 // A loaded/saved session may only update an existing record.
                 // Deletion (including clear_store) must win over a stale save.
-                let update = format!(
-                    "UPDATE {} SET expires = $1, session = $2 WHERE id = $3",
-                    self.table
-                );
-                let updated = sqlx::query(AssertSqlSafe(update))
+                let updated = sqlx::query(AssertSqlSafe(self.sql.update.as_str()))
                     .bind(expires)
                     .bind(&json)
                     .bind(&id)
@@ -287,11 +315,7 @@ mod pg {
                     return Err(crate::SessionConflict.into());
                 }
             } else {
-                let insert = format!(
-                    "INSERT INTO {} (id, expires, session) VALUES ($1, $2, $3)",
-                    self.table
-                );
-                sqlx::query(AssertSqlSafe(insert))
+                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
                     .bind(&id)
                     .bind(expires)
                     .bind(&json)
@@ -299,9 +323,9 @@ mod pg {
                     .await
                     .map_err(map_insert_error)?;
             }
+            let delete_sql = self.sql.delete_one.as_str();
             finish_save(session, revision, write, async {
-                let delete = format!("DELETE FROM {} WHERE id = $1", self.table);
-                sqlx::query(AssertSqlSafe(delete))
+                sqlx::query(AssertSqlSafe(delete_sql))
                     .bind(&id)
                     .execute(&self.pool)
                     .await
@@ -311,8 +335,7 @@ mod pg {
 
         async fn destroy_session(&self, mut session: Session) -> Result {
             let deletion = session.begin_delete().await?;
-            let sql = format!("DELETE FROM {} WHERE id = $1", self.table);
-            sqlx::query(AssertSqlSafe(sql))
+            sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
                 .bind(deletion.id())
                 .execute(&self.pool)
                 .await?;
@@ -320,8 +343,9 @@ mod pg {
         }
 
         async fn clear_store(&self) -> Result {
-            let sql = format!("DELETE FROM {}", self.table);
-            sqlx::query(AssertSqlSafe(sql)).execute(&self.pool).await?;
+            sqlx::query(AssertSqlSafe(self.sql.clear.as_str()))
+                .execute(&self.pool)
+                .await?;
             Ok(())
         }
     }
@@ -448,8 +472,11 @@ mod sqlite {
                 .iter()
                 .any(|spelling| token.eq_ignore_ascii_case(spelling))
         });
+        // SQLite accepts both `IS NOT NULL` and the `NOT NULL` shorthand, while
+        // `expires IS (NOT NULL)` tests for NULL instead and must be rejected.
+        let _ = tokens.next_if(|token| token.eq_ignore_ascii_case("IS"));
         expiry
-            && ["IS", "NOT", "NULL"].into_iter().all(|expected| {
+            && ["NOT", "NULL"].into_iter().all(|expected| {
                 tokens
                     .next()
                     .is_some_and(|token| token.eq_ignore_ascii_case(expected))
@@ -539,18 +566,53 @@ mod sqlite {
         Ok(false)
     }
 
+    fn build_sql(table: String) -> Arc<PrebuiltSql> {
+        let load = format!(
+            "SELECT session FROM {table} WHERE id = ? AND (expires IS NULL OR expires >= ?)"
+        );
+        let insert = format!("INSERT INTO {table} (id, expires, session) VALUES (?, ?, ?)");
+        let update = format!("UPDATE {table} SET expires = ?, session = ? WHERE id = ?");
+        let delete_one = format!("DELETE FROM {table} WHERE id = ?");
+        let clear = format!("DELETE FROM {table}");
+        let count = format!("SELECT COUNT(*) FROM {table}");
+        let cleanup = format!(
+            "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < ? \
+             AND id IN (SELECT id FROM {table} WHERE expires IS NOT NULL AND expires < ? \
+             ORDER BY expires, id LIMIT ?)"
+        );
+        Arc::new(PrebuiltSql {
+            table,
+            load,
+            insert,
+            update,
+            delete_one,
+            clear,
+            count,
+            cleanup,
+        })
+    }
+
     /// SQLite-backed session store.
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub struct SqlxSqliteStore {
         pool: SqlitePool,
-        table: String,
+        sql: Arc<PrebuiltSql>,
+    }
+
+    impl std::fmt::Debug for SqlxSqliteStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SqlxSqliteStore")
+                .field("pool", &self.pool)
+                .field("table", &self.sql.table)
+                .finish()
+        }
     }
 
     impl SqlxSqliteStore {
         pub fn new(pool: SqlitePool) -> Self {
             Self {
                 pool,
-                table: "saysion_sessions".to_string(),
+                sql: build_sql("saysion_sessions".to_string()),
             }
         }
 
@@ -563,33 +625,35 @@ mod sqlite {
         /// String literals work directly. For a name from trusted application
         /// configuration, use [`sqlx::AssertSqlSafe`] after validating it.
         pub fn with_table(mut self, table: impl SqlSafeStr) -> Self {
-            self.table = table.into_sql_str().as_str().to_owned();
+            self.sql = build_sql(table.into_sql_str().as_str().to_owned());
             self
         }
 
         pub async fn migrate(&self) -> Result {
+            use sqlx::Connection as _;
+
+            let table_name = &self.sql.table;
             let mut connection = self.pool.acquire().await?;
+            // Acquire SQLite's write lock up front so concurrent migrations
+            // using different aliases for the same table inspect and create the
+            // cleanup index atomically, rolling back cleanly on cancellation.
+            let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
             let sql = format!(
-                "CREATE TABLE IF NOT EXISTS {table} (\
+                "CREATE TABLE IF NOT EXISTS {table_name} (\
                     id TEXT PRIMARY KEY NOT NULL, \
                     expires INTEGER NULL, \
                     session TEXT NOT NULL\
-                )",
-                table = self.table
+                )"
             );
-            sqlx::query(AssertSqlSafe(sql))
-                .execute(&mut *connection)
-                .await?;
-            if has_expiry_index(&mut connection, &self.table).await? {
-                return Ok(());
+            sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
+            if !has_expiry_index(&mut tx, table_name).await? {
+                let (index, table) = index_target(table_name);
+                let sql = format!(
+                    "CREATE INDEX IF NOT EXISTS {index} ON {table} (expires, id) WHERE expires IS NOT NULL"
+                );
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
             }
-            let (index, table) = index_target(&self.table);
-            let sql = format!(
-                "CREATE INDEX IF NOT EXISTS {index} ON {table} (expires, id) WHERE expires IS NOT NULL"
-            );
-            sqlx::query(AssertSqlSafe(sql))
-                .execute(&mut *connection)
-                .await?;
+            tx.commit().await?;
             Ok(())
         }
 
@@ -603,13 +667,7 @@ mod sqlite {
         pub async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
             let limit = cleanup_limit(limit)?;
             let now = now_unix();
-            let sql = format!(
-                "DELETE FROM {0} WHERE expires IS NOT NULL AND expires < ? \
-                 AND id IN (SELECT id FROM {0} WHERE expires IS NOT NULL AND expires < ? \
-                 ORDER BY expires, id LIMIT ?)",
-                self.table
-            );
-            Ok(sqlx::query(AssertSqlSafe(sql))
+            Ok(sqlx::query(AssertSqlSafe(self.sql.cleanup.as_str()))
                 .bind(now)
                 .bind(now)
                 .bind(limit)
@@ -619,8 +677,7 @@ mod sqlite {
         }
 
         pub async fn count(&self) -> Result<i64> {
-            let sql = format!("SELECT COUNT(*) FROM {}", self.table);
-            let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(sql))
+            let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(self.sql.count.as_str()))
                 .fetch_one(&self.pool)
                 .await?;
             Ok(n)
@@ -631,11 +688,7 @@ mod sqlite {
     impl SessionStore for SqlxSqliteStore {
         async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
             let id = Session::id_from_cookie_value(&cookie_value)?;
-            let sql = format!(
-                "SELECT session FROM {} WHERE id = ? AND (expires IS NULL OR expires >= ?)",
-                self.table
-            );
-            let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(sql))
+            let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(self.sql.load.as_str()))
                 .bind(&id)
                 .bind(now_unix())
                 .fetch_optional(&self.pool)
@@ -655,19 +708,14 @@ mod sqlite {
             let write = session.begin_backend_write(&origin, true).await?;
             if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                 let mut tx = self.pool.begin().await?;
-                let delete = format!("DELETE FROM {} WHERE id = ?", self.table);
-                let removed = sqlx::query(AssertSqlSafe(delete))
+                let removed = sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
                     .bind(origin)
                     .execute(&mut *tx)
                     .await?;
                 if removed.rows_affected() != 1 {
                     return Err(crate::SessionConflict.into());
                 }
-                let insert = format!(
-                    "INSERT INTO {} (id, expires, session) VALUES (?, ?, ?)",
-                    self.table
-                );
-                sqlx::query(AssertSqlSafe(insert))
+                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
                     .bind(&id)
                     .bind(expires)
                     .bind(&json)
@@ -678,11 +726,7 @@ mod sqlite {
             } else if origin.is_some() {
                 // A loaded/saved session may only update an existing record.
                 // Deletion (including clear_store) must win over a stale save.
-                let update = format!(
-                    "UPDATE {} SET expires = ?, session = ? WHERE id = ?",
-                    self.table
-                );
-                let updated = sqlx::query(AssertSqlSafe(update))
+                let updated = sqlx::query(AssertSqlSafe(self.sql.update.as_str()))
                     .bind(expires)
                     .bind(&json)
                     .bind(&id)
@@ -692,11 +736,7 @@ mod sqlite {
                     return Err(crate::SessionConflict.into());
                 }
             } else {
-                let insert = format!(
-                    "INSERT INTO {} (id, expires, session) VALUES (?, ?, ?)",
-                    self.table
-                );
-                sqlx::query(AssertSqlSafe(insert))
+                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
                     .bind(&id)
                     .bind(expires)
                     .bind(&json)
@@ -704,9 +744,9 @@ mod sqlite {
                     .await
                     .map_err(map_insert_error)?;
             }
+            let delete_sql = self.sql.delete_one.as_str();
             finish_save(session, revision, write, async {
-                let delete = format!("DELETE FROM {} WHERE id = ?", self.table);
-                sqlx::query(AssertSqlSafe(delete))
+                sqlx::query(AssertSqlSafe(delete_sql))
                     .bind(&id)
                     .execute(&self.pool)
                     .await
@@ -716,8 +756,7 @@ mod sqlite {
 
         async fn destroy_session(&self, mut session: Session) -> Result {
             let deletion = session.begin_delete().await?;
-            let sql = format!("DELETE FROM {} WHERE id = ?", self.table);
-            sqlx::query(AssertSqlSafe(sql))
+            sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
                 .bind(deletion.id())
                 .execute(&self.pool)
                 .await?;
@@ -725,8 +764,9 @@ mod sqlite {
         }
 
         async fn clear_store(&self) -> Result {
-            let sql = format!("DELETE FROM {}", self.table);
-            sqlx::query(AssertSqlSafe(sql)).execute(&self.pool).await?;
+            sqlx::query(AssertSqlSafe(self.sql.clear.as_str()))
+                .execute(&self.pool)
+                .await?;
             Ok(())
         }
     }
@@ -867,18 +907,52 @@ mod mysql {
         }
     }
 
+    fn build_sql(table: String) -> Arc<PrebuiltSql> {
+        let load = format!(
+            "SELECT session FROM {table} WHERE id = ? AND (expires IS NULL OR expires >= ?)"
+        );
+        let insert = format!("INSERT INTO {table} (id, expires, session) VALUES (?, ?, ?)");
+        let update = format!("UPDATE {table} SET expires = ?, session = ? WHERE id = ?");
+        let delete_one = format!("DELETE FROM {table} WHERE id = ?");
+        let clear = format!("DELETE FROM {table}");
+        let count = format!("SELECT COUNT(*) FROM {table}");
+        let cleanup = format!(
+            "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < ? \
+             ORDER BY expires, id LIMIT ?"
+        );
+        Arc::new(PrebuiltSql {
+            table,
+            load,
+            insert,
+            update,
+            delete_one,
+            clear,
+            count,
+            cleanup,
+        })
+    }
+
     /// MySQL/MariaDB-backed session store.
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub struct SqlxMySqlStore {
         pool: MySqlPool,
-        table: String,
+        sql: Arc<PrebuiltSql>,
+    }
+
+    impl std::fmt::Debug for SqlxMySqlStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SqlxMySqlStore")
+                .field("pool", &self.pool)
+                .field("table", &self.sql.table)
+                .finish()
+        }
     }
 
     impl SqlxMySqlStore {
         pub fn new(pool: MySqlPool) -> Self {
             Self {
                 pool,
-                table: "saysion_sessions".to_string(),
+                sql: build_sql("saysion_sessions".to_string()),
             }
         }
 
@@ -891,11 +965,12 @@ mod mysql {
         /// String literals work directly. For a name from trusted application
         /// configuration, use [`sqlx::AssertSqlSafe`] after validating it.
         pub fn with_table(mut self, table: impl SqlSafeStr) -> Self {
-            self.table = table.into_sql_str().as_str().to_owned();
+            self.sql = build_sql(table.into_sql_str().as_str().to_owned());
             self
         }
 
         pub async fn migrate(&self) -> Result {
+            let table = &self.sql.table;
             // Reuse this connection for DDL and metadata so a single-connection
             // pool never waits for itself while checking engine and charset.
             let mut connection = self.pool.acquire().await?;
@@ -904,13 +979,12 @@ mod mysql {
                     id VARCHAR(128) PRIMARY KEY NOT NULL, \
                     expires BIGINT NULL, \
                     session TEXT CHARACTER SET utf8mb4 NOT NULL\
-                ) ENGINE=InnoDB",
-                table = self.table
+                ) ENGINE=InnoDB"
             );
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&mut *connection)
                 .await?;
-            let (database, name) = table_status_target(&self.table);
+            let (database, name) = table_status_target(table);
             let statuses = sqlx::query(AssertSqlSafe(format!(
                 "SHOW TABLE STATUS {database} WHERE Name = ?"
             )))
@@ -936,8 +1010,7 @@ mod mysql {
             // existing column. Reject incompatible legacy tables instead of
             // allowing strict-mode failures or non-strict character replacement.
             let column = sqlx::query(AssertSqlSafe(format!(
-                "SHOW FULL COLUMNS FROM {} LIKE 'session'",
-                self.table
+                "SHOW FULL COLUMNS FROM {table} LIKE 'session'"
             )))
             .fetch_one(&mut *connection)
             .await?;
@@ -948,13 +1021,13 @@ mod mysql {
                     .is_some_and(|name| name.starts_with("utf8mb4_")),
                 "MySQL session column must use utf8mb4; migrate the existing column explicitly before using this store"
             );
-            if has_expiry_index(&mut connection, &self.table).await? {
+            if has_expiry_index(&mut connection, table).await? {
                 return Ok(());
             }
             let sql = format!(
                 "CREATE INDEX {} ON {} (expires, id)",
-                expiry_index_name(&self.table),
-                self.table
+                expiry_index_name(table),
+                table
             );
             if let Err(error) = sqlx::query(AssertSqlSafe(sql))
                 .execute(&mut *connection)
@@ -982,12 +1055,7 @@ mod mysql {
         /// Delete 1..=10,000 expired rows at most and return the number removed.
         pub async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
             let limit = cleanup_limit(limit)?;
-            let sql = format!(
-                "DELETE FROM {} WHERE expires IS NOT NULL AND expires < ? \
-                 ORDER BY expires, id LIMIT ?",
-                self.table
-            );
-            Ok(sqlx::query(AssertSqlSafe(sql))
+            Ok(sqlx::query(AssertSqlSafe(self.sql.cleanup.as_str()))
                 .bind(now_unix())
                 .bind(limit)
                 .execute(&self.pool)
@@ -996,8 +1064,7 @@ mod mysql {
         }
 
         pub async fn count(&self) -> Result<i64> {
-            let sql = format!("SELECT COUNT(*) FROM {}", self.table);
-            let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(sql))
+            let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(self.sql.count.as_str()))
                 .fetch_one(&self.pool)
                 .await?;
             Ok(n)
@@ -1008,11 +1075,7 @@ mod mysql {
     impl SessionStore for SqlxMySqlStore {
         async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
             let id = Session::id_from_cookie_value(&cookie_value)?;
-            let sql = format!(
-                "SELECT session FROM {} WHERE id = ? AND (expires IS NULL OR expires >= ?)",
-                self.table
-            );
-            let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(sql))
+            let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(self.sql.load.as_str()))
                 .bind(&id)
                 .bind(now_unix())
                 .fetch_optional(&self.pool)
@@ -1038,19 +1101,14 @@ mod mysql {
             let write = session.begin_backend_write(&origin, true).await?;
             if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                 let mut tx = self.pool.begin().await?;
-                let delete = format!("DELETE FROM {} WHERE id = ?", self.table);
-                let removed = sqlx::query(AssertSqlSafe(delete))
+                let removed = sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
                     .bind(origin)
                     .execute(&mut *tx)
                     .await?;
                 if removed.rows_affected() != 1 {
                     return Err(crate::SessionConflict.into());
                 }
-                let insert = format!(
-                    "INSERT INTO {} (id, expires, session) VALUES (?, ?, ?)",
-                    self.table
-                );
-                sqlx::query(AssertSqlSafe(insert))
+                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
                     .bind(&id)
                     .bind(expires)
                     .bind(&json)
@@ -1061,11 +1119,7 @@ mod mysql {
             } else if origin.is_some() {
                 // A loaded/saved session may only update an existing record.
                 // Deletion (including clear_store) must win over a stale save.
-                let update = format!(
-                    "UPDATE {} SET expires = ?, session = ? WHERE id = ?",
-                    self.table
-                );
-                let updated = sqlx::query(AssertSqlSafe(update))
+                let updated = sqlx::query(AssertSqlSafe(self.sql.update.as_str()))
                     .bind(expires)
                     .bind(&json)
                     .bind(&id)
@@ -1075,11 +1129,7 @@ mod mysql {
                     return Err(crate::SessionConflict.into());
                 }
             } else {
-                let insert = format!(
-                    "INSERT INTO {} (id, expires, session) VALUES (?, ?, ?)",
-                    self.table
-                );
-                sqlx::query(AssertSqlSafe(insert))
+                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
                     .bind(&id)
                     .bind(expires)
                     .bind(&json)
@@ -1087,9 +1137,9 @@ mod mysql {
                     .await
                     .map_err(map_insert_error)?;
             }
+            let delete_sql = self.sql.delete_one.as_str();
             finish_save(session, revision, write, async {
-                let delete = format!("DELETE FROM {} WHERE id = ?", self.table);
-                sqlx::query(AssertSqlSafe(delete))
+                sqlx::query(AssertSqlSafe(delete_sql))
                     .bind(&id)
                     .execute(&self.pool)
                     .await
@@ -1099,8 +1149,7 @@ mod mysql {
 
         async fn destroy_session(&self, mut session: Session) -> Result {
             let deletion = session.begin_delete().await?;
-            let sql = format!("DELETE FROM {} WHERE id = ?", self.table);
-            sqlx::query(AssertSqlSafe(sql))
+            sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
                 .bind(deletion.id())
                 .execute(&self.pool)
                 .await?;
@@ -1108,8 +1157,9 @@ mod mysql {
         }
 
         async fn clear_store(&self) -> Result {
-            let sql = format!("DELETE FROM {}", self.table);
-            sqlx::query(AssertSqlSafe(sql)).execute(&self.pool).await?;
+            sqlx::query(AssertSqlSafe(self.sql.clear.as_str()))
+                .execute(&self.pool)
+                .await?;
             Ok(())
         }
     }
