@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use hmac::{Hmac, Mac};
@@ -8,6 +9,7 @@ use crate::{Result, Session, SessionStore, async_trait};
 
 const PREFIX: &str = "s1.";
 const DOMAIN: &[u8] = b"saysion:signed-cookie:v1:";
+const CONTEXT_DOMAIN: &[u8] = b"saysion:signed-cookie-ctx:v1:";
 const TAG_LEN: usize = 32;
 const MAX_VALUE_LEN: usize = 3800;
 const MAX_BINARY_LEN: usize = (MAX_VALUE_LEN - PREFIX.len()) / 4 * 3;
@@ -16,6 +18,8 @@ const MAX_BINARY_LEN: usize = (MAX_VALUE_LEN - PREFIX.len()) / 4 * 3;
 ///
 /// The signing key must contain at least 32 bytes of cryptographically random
 /// secret material. Keep it separate from keys used by other protocols.
+/// [`Self::with_context`] binds signatures to a specific cookie name or purpose
+/// so values signed with a shared key cannot be substituted across cookies.
 /// [`Self::with_fallback_key`] permits existing cookies to survive key rotation;
 /// only the current key signs new values. Remove fallback keys after the maximum
 /// lifetime of cookies signed by them.
@@ -55,12 +59,14 @@ const MAX_BINARY_LEN: usize = (MAX_VALUE_LEN - PREFIX.len()) / 4 * 3;
 pub struct SignedCookieStore {
     signing_key: Hmac<Sha256>,
     fallback_keys: Vec<Hmac<Sha256>>,
+    context: Option<Arc<[u8]>>,
 }
 
 impl fmt::Debug for SignedCookieStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SignedCookieStore")
             .field("fallback_key_count", &self.fallback_keys.len())
+            .field("has_context", &self.context.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -71,7 +77,17 @@ impl SignedCookieStore {
         Ok(Self {
             signing_key: Self::key(key.as_ref())?,
             fallback_keys: Vec::new(),
+            context: None,
         })
+    }
+
+    /// Bind authentication tags to a cookie name or application context.
+    ///
+    /// Cookies signed with a different context (or with no context) will not
+    /// verify even when stores share the same signing key.
+    pub fn with_context(mut self, context: impl AsRef<[u8]>) -> Self {
+        self.context = Some(Arc::from(context.as_ref()));
+        self
     }
 
     /// Accept cookies signed by an old key without using it for new cookies.
@@ -90,9 +106,16 @@ impl SignedCookieStore {
         Ok(Hmac::<Sha256>::new_from_slice(bytes)?)
     }
 
-    fn mac(key: &Hmac<Sha256>, payload: &[u8]) -> Hmac<Sha256> {
+    fn mac(key: &Hmac<Sha256>, context: Option<&[u8]>, payload: &[u8]) -> Hmac<Sha256> {
         let mut mac = key.clone();
-        mac.update(DOMAIN);
+        match context {
+            Some(ctx) => {
+                mac.update(CONTEXT_DOMAIN);
+                mac.update(&(ctx.len() as u64).to_le_bytes());
+                mac.update(ctx);
+            }
+            None => mac.update(DOMAIN),
+        }
         mac.update(payload);
         mac
     }
@@ -113,9 +136,10 @@ impl SessionStore for SignedCookieStore {
         let Some((tag, payload)) = bytes.split_at_checked(TAG_LEN) else {
             return Ok(None);
         };
+        let context = self.context.as_deref();
         let authenticated = std::iter::once(&self.signing_key)
             .chain(&self.fallback_keys)
-            .any(|key| Self::mac(key, payload).verify_slice(tag).is_ok());
+            .any(|key| Self::mac(key, context, payload).verify_slice(tag).is_ok());
         if !authenticated {
             return Ok(None);
         }
@@ -138,7 +162,7 @@ impl SessionStore for SignedCookieStore {
         let (payload_len, revision) = {
             let (tag_buffer, payload_buffer) = buffer.split_at_mut(TAG_LEN);
             let (payload, revision) = session.serialize_bounded(payload_buffer)?;
-            let tag = Self::mac(&self.signing_key, payload)
+            let tag = Self::mac(&self.signing_key, self.context.as_deref(), payload)
                 .finalize()
                 .into_bytes();
             tag_buffer.copy_from_slice(&tag);
@@ -184,7 +208,7 @@ mod tests {
         assert!(largest > 0);
         session.insert_raw("large", "A".repeat(largest));
         let payload = postcard::to_stdvec(&session)?;
-        let tag = SignedCookieStore::mac(&store.signing_key, &payload)
+        let tag = SignedCookieStore::mac(&store.signing_key, None, &payload)
             .finalize()
             .into_bytes();
         let mut expected = tag.to_vec();
@@ -286,7 +310,7 @@ mod tests {
         assert!(store.store_session(large).await.is_err());
 
         for payload in [&b"invalid postcard"[..], &b""[..]] {
-            let tag = SignedCookieStore::mac(&store.signing_key, payload)
+            let tag = SignedCookieStore::mac(&store.signing_key, None, payload)
                 .finalize()
                 .into_bytes();
             let mut bytes = tag.to_vec();
@@ -302,7 +326,7 @@ mod tests {
         // Even authenticated payloads must contain exactly one session.
         let mut trailing = postcard::to_stdvec(&Session::new())?;
         trailing.push(0);
-        let tag = SignedCookieStore::mac(&store.signing_key, &trailing)
+        let tag = SignedCookieStore::mac(&store.signing_key, None, &trailing)
             .finalize()
             .into_bytes();
         let mut bytes = tag.to_vec();
@@ -327,6 +351,69 @@ mod tests {
         );
         let store = SignedCookieStore::new(b"a-secret-key-that-must-never-be-logged")?;
         assert!(!format!("{store:?}").contains("secret"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn context_binding_prevents_cross_cookie_substitution() -> Result {
+        let uncontextualized = SignedCookieStore::new(KEY)?;
+        let user_store = SignedCookieStore::new(KEY)?.with_context("user_session");
+        let admin_store = SignedCookieStore::new(KEY)?.with_context("admin_session");
+        let empty_ctx_store = SignedCookieStore::new(KEY)?.with_context("");
+
+        let mut user_session = Session::new();
+        user_session.insert("role", "member")?;
+        let user_cookie = user_store.store_session(user_session).await?.unwrap();
+
+        assert_eq!(
+            user_store
+                .load_session(user_cookie.clone())
+                .await?
+                .unwrap()
+                .get::<String>("role")
+                .as_deref(),
+            Some("member")
+        );
+        assert!(
+            admin_store
+                .load_session(user_cookie.clone())
+                .await?
+                .is_none()
+        );
+        assert!(uncontextualized.load_session(user_cookie).await?.is_none());
+
+        let unctx_cookie = uncontextualized
+            .store_session(Session::new())
+            .await?
+            .unwrap();
+        assert!(
+            user_store
+                .load_session(unctx_cookie.clone())
+                .await?
+                .is_none()
+        );
+        assert!(empty_ctx_store.load_session(unctx_cookie).await?.is_none());
+
+        // Fallback key rotation still works within the matching context only.
+        let rotated_user = SignedCookieStore::new([99; 32])?
+            .with_context("user_session")
+            .with_fallback_key(KEY)?;
+        let rotated_admin = SignedCookieStore::new([99; 32])?
+            .with_context("admin_session")
+            .with_fallback_key(KEY)?;
+        let legacy_user_cookie = user_store.store_session(Session::new()).await?.unwrap();
+        assert!(
+            rotated_user
+                .load_session(legacy_user_cookie.clone())
+                .await?
+                .is_some()
+        );
+        assert!(
+            rotated_admin
+                .load_session(legacy_user_cookie)
+                .await?
+                .is_none()
+        );
         Ok(())
     }
 }
