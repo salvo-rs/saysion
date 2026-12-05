@@ -44,12 +44,14 @@ webpki-roots = { version = "1.0.10", default-features = false, optional = true }
 tokio = { version = "1.53.3", default-features = false, optional = true }
 
 # Optional backends
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"], optional = true }
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"], optional = true }
 mongodb = { version = "3", optional = true }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio"], optional = true }
 
 [features]
 default = []
+encrypted-cookie = ["dep:chacha20poly1305"]
 redis = ["dep:redis", "dep:tokio"]
 mongodb = ["dep:mongodb", "dep:tokio", "dep:ctutils", "dep:rustls", "dep:rustls-webpki", "dep:webpki-roots"]
 sqlx = ["dep:sqlx", "dep:tokio"]
