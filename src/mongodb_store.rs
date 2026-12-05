@@ -18,6 +18,23 @@ fn expiry_datetime(expiry: &time::OffsetDateTime) -> BsonDateTime {
     BsonDateTime::from_millis(millis)
 }
 
+fn cutoff_datetime(now: &time::OffsetDateTime) -> BsonDateTime {
+    // Round down so sub-millisecond sessions within the current millisecond are
+    // still fetched and checked precisely by Session::validate_loaded.
+    let millis = now.unix_timestamp() * 1000 + i64::from(now.nanosecond() / 1_000_000);
+    BsonDateTime::from_millis(millis)
+}
+
+fn lookup_filter(id: &str, now: &time::OffsetDateTime) -> mongodb::bson::Document {
+    doc! {
+        "_id": id,
+        "$or": [
+            { "expires_at": null },
+            { "expires_at": { "$gte": cutoff_datetime(now) } },
+        ],
+    }
+}
+
 /// A session store backed by MongoDB.
 ///
 /// The official `mongodb` driver maintains its own connection pool
@@ -110,9 +127,10 @@ impl SessionStore for MongoDbStore {
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie_value)?;
         tracing::debug!("loading session by id `{}`", id);
+        let filter = lookup_filter(&id, &time::OffsetDateTime::now_utc());
         let found = self
             .coll()
-            .find_one(doc! { "_id": &id })
+            .find_one(filter)
             .selection_criteria(ReadPreference::Primary.into())
             .await?;
         match found {
@@ -208,5 +226,36 @@ mod tests {
             let expiry = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap();
             assert_eq!(expiry_datetime(&expiry).timestamp_millis(), millis);
         }
+    }
+
+    #[test]
+    fn lookup_cutoff_never_excludes_unexpired_submillisecond_sessions() {
+        for (now_nanos, floor_millis) in [
+            (0, 0),
+            (1, 0),
+            (999_999, 0),
+            (1_000_000, 1),
+            (1_999_999, 1),
+            (-1, -1),
+            (-999_999, -1),
+            (-1_000_000, -1),
+            (-1_000_001, -2),
+        ] {
+            let now = time::OffsetDateTime::from_unix_timestamp_nanos(now_nanos).unwrap();
+            assert_eq!(cutoff_datetime(&now).timestamp_millis(), floor_millis);
+            // Any expiry >= now must satisfy expiry_datetime >= cutoff_datetime.
+            for delta_nanos in [0, 1, 500_000, 1_000_000] {
+                let expiry =
+                    time::OffsetDateTime::from_unix_timestamp_nanos(now_nanos + delta_nanos)
+                        .unwrap();
+                assert!(
+                    expiry_datetime(&expiry).timestamp_millis()
+                        >= cutoff_datetime(&now).timestamp_millis()
+                );
+            }
+        }
+        let filter = lookup_filter("session-id", &time::OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(filter.get_str("_id").unwrap(), "session-id");
+        assert!(filter.get_array("$or").is_ok());
     }
 }

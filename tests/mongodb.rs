@@ -126,3 +126,37 @@ async fn mongodb_destroy_and_clear() {
     assert_eq!(store.count().await.unwrap(), 0);
     store.finish().await;
 }
+
+#[tokio::test]
+#[ignore]
+async fn mongodb_lookup_filters_expired_documents_before_ttl_purge() {
+    use mongodb::bson::{DateTime as BsonDateTime, Document, doc};
+
+    let client = mongodb::Client::with_uri_str(url()).await.unwrap();
+    let coll_name = format!("sessions_no_ttl_{:016x}", rand::random::<u64>());
+    // Deliberately skip initialize() so MongoDB's TTL monitor never deletes the
+    // expired document; the query filter itself must skip fetching it.
+    let store = MongoDbStore::new(client.clone(), "saysion_test").with_collection(&coll_name);
+    let raw_coll = client
+        .database("saysion_test")
+        .collection::<Document>(&coll_name);
+
+    let expired_session = Session::new();
+    let expired_id = expired_session.id().to_owned();
+    let expired_cookie = expired_session.into_cookie_value().unwrap();
+    raw_coll
+        .insert_one(doc! {
+            "_id": expired_id,
+            "expires_at": BsonDateTime::from_millis(
+                (saysion::time::OffsetDateTime::now_utc() - Duration::from_secs(5))
+                    .unix_timestamp()
+                    * 1000
+            ),
+            "session": "not-valid-json-if-fetched",
+        })
+        .await
+        .unwrap();
+
+    assert!(store.load_session(expired_cookie).await.unwrap().is_none());
+    raw_coll.drop().await.unwrap();
+}
