@@ -59,6 +59,8 @@ mod session_save;
 mod session_store;
 mod signed_cookie_store;
 
+#[cfg(feature = "encrypted-cookie")]
+mod encrypted_cookie_store;
 #[cfg(feature = "mongodb")]
 mod mongodb_store;
 #[cfg(feature = "redis")]
@@ -78,6 +80,8 @@ pub use session_save::{SessionSave, SessionSnapshot};
 pub use session_store::{SessionConflict, SessionStore};
 pub use signed_cookie_store::SignedCookieStore;
 
+#[cfg(feature = "encrypted-cookie")]
+pub use encrypted_cookie_store::EncryptedCookieStore;
 #[cfg(feature = "mongodb")]
 pub use mongodb_store::MongoDbStore;
 #[cfg(feature = "redis")]

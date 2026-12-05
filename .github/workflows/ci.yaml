@@ -22,6 +22,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         cargo_args: ['', '--all-features']
         include:
+          - { os: ubuntu-latest, cargo_args: '--features encrypted-cookie' }
           - { os: ubuntu-latest, cargo_args: '--features redis' }
           - { os: ubuntu-latest, cargo_args: '--features mongodb' }
           - { os: ubuntu-latest, cargo_args: '--features sqlx' }
