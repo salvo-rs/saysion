@@ -185,7 +185,7 @@ async fn unrelated_partial_or_prefix_columns_do_not_replace_the_expiry_index() {
             .await
             .unwrap();
         let (indexes,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL AND name NOT LIKE 'saysion_principal_%'",
         )
         .bind(table)
         .fetch_one(&pool)
@@ -218,7 +218,7 @@ async fn partial_index_ignores_comments_and_quoted_where_identifiers() {
         .await
         .unwrap();
     let (indexes,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='sessions' AND sql IS NOT NULL",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='sessions' AND sql IS NOT NULL AND name NOT LIKE 'saysion_principal_%'",
     )
     .fetch_one(&pool)
     .await

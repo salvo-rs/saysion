@@ -1,0 +1,68 @@
+use saysion::{MemoryStore, PrincipalSessionStore, Session};
+
+async fn assert_principal_revocation<S: PrincipalSessionStore>(store: &S) -> saysion::Result {
+    let mut alice_web = Session::new();
+    alice_web.set_principal("user:alice");
+    alice_web.insert("device", "web")?;
+    assert_eq!(alice_web.principal().as_deref(), Some("user:alice"));
+    let web_cookie = store.store_session(alice_web).await?.unwrap();
+
+    let mut alice_mobile = Session::new();
+    alice_mobile.set_principal("user:alice");
+    alice_mobile.insert("device", "mobile")?;
+    let mobile_cookie = store.store_session(alice_mobile).await?.unwrap();
+
+    let mut bob = Session::new();
+    bob.set_principal("user:bob");
+    bob.insert("device", "laptop")?;
+    let bob_cookie = store.store_session(bob).await?.unwrap();
+
+    // Loaded sessions retain their principal binding.
+    let mut loaded_web = store.load_session(web_cookie.clone()).await?.unwrap();
+    assert_eq!(loaded_web.principal().as_deref(), Some("user:alice"));
+
+    // Rotating a session preserves its principal index.
+    loaded_web.regenerate();
+    let rotated_web_cookie = store.store_session(loaded_web).await?.unwrap();
+    assert!(store.load_session(web_cookie).await?.is_none());
+    assert!(
+        store
+            .load_session(rotated_web_cookie.clone())
+            .await?
+            .is_some()
+    );
+
+    // Revoking Alice removes both of her sessions and leaves Bob untouched.
+    let removed = store.destroy_principal("user:alice").await?;
+    assert_eq!(removed, 2);
+    assert!(store.load_session(rotated_web_cookie).await?.is_none());
+    assert!(store.load_session(mobile_cookie).await?.is_none());
+    assert!(store.load_session(bob_cookie.clone()).await?.is_some());
+
+    // Re-revoking Alice is a no-op returning 0.
+    assert_eq!(store.destroy_principal("user:alice").await?, 0);
+
+    // Clearing principal unbinds the session from future principal revocation.
+    let mut loaded_bob = store.load_session(bob_cookie).await?.unwrap();
+    loaded_bob.clear_principal();
+    assert_eq!(loaded_bob.principal(), None);
+    let _ = store.store_session(loaded_bob).await?;
+    assert_eq!(store.destroy_principal("user:bob").await?, 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_store_supports_principal_revocation() -> saysion::Result {
+    let store = MemoryStore::new();
+    assert_principal_revocation(&store).await
+}
+
+#[cfg(feature = "sqlx-sqlite")]
+#[tokio::test]
+async fn sqlite_store_supports_principal_revocation() -> saysion::Result {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
+    let store = saysion::SqlxSqliteStore::new(pool);
+    store.migrate().await?;
+    assert_principal_revocation(&store).await
+}

@@ -5,7 +5,7 @@
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{AsyncCommands, Client};
 
-use crate::{Result, Session, SessionStore};
+use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_PREFIX: &str = "saysion/";
 const SCAN_BATCH_SIZE: usize = 256;
@@ -189,6 +189,38 @@ impl RedisStore {
         format!("{}{}", self.prefix, id)
     }
 
+    fn principal_prefix(&self) -> String {
+        format!("{}principal:", self.prefix)
+    }
+
+    fn principal_key(&self, principal: &str) -> String {
+        format!("{}principal:{}", self.prefix, principal)
+    }
+
+    /// Destroy all sessions currently indexed under `principal`, returning the
+    /// number of live session keys removed.
+    pub async fn destroy_principal(&self, principal: &str) -> Result<u64> {
+        let mut conn = self.conn.clone();
+        let pkey = self.principal_key(principal);
+        let ids: Vec<String> = conn.smembers(&pkey).await?;
+        let mut removed = 0_u64;
+        if !ids.is_empty() {
+            let keys: Vec<String> = ids.iter().map(|id| self.key(id)).collect();
+            for batch in keys.chunks(SCAN_BATCH_SIZE) {
+                let count: u64 = redis::cmd("UNLINK")
+                    .arg(batch)
+                    .query_async(&mut conn)
+                    .await?;
+                removed += count;
+            }
+        }
+        let _: usize = redis::cmd("UNLINK")
+            .arg(&pkey)
+            .query_async(&mut conn)
+            .await?;
+        Ok(removed)
+    }
+
     /// Count sessions using incremental `SCAN` calls.
     ///
     /// The prefix is matched literally, including Redis glob characters.
@@ -210,9 +242,13 @@ impl RedisStore {
                 .arg(SCAN_BATCH_SIZE)
                 .query_async(&mut conn)
                 .await?;
+            let principal_prefix = self.principal_prefix();
             total += keys
                 .iter()
-                .filter(|key| key.starts_with(self.prefix.as_bytes()))
+                .filter(|key| {
+                    key.starts_with(self.prefix.as_bytes())
+                        && !key.starts_with(principal_prefix.as_bytes())
+                })
                 .count();
             cursor = next;
             if cursor == 0 {
@@ -280,6 +316,11 @@ impl SessionStore for RedisStore {
                 write.confirm_removed();
                 return Err(error);
             }
+            if let Some(principal) = captured.principal.as_deref() {
+                let pkey = self.principal_key(principal);
+                let _: usize = conn.sadd(&pkey, &id).await?;
+                let _: usize = conn.srem(&pkey, old_id).await?;
+            }
             session.mark_persisted();
             session.acknowledge_revision(captured.revision);
             return Ok(session.into_cookie_value());
@@ -321,6 +362,9 @@ impl SessionStore for RedisStore {
             let _: () = conn.del(self.key(&id)).await?;
             write.confirm_removed();
             return Err(error);
+        }
+        if let Some(principal) = captured.principal.as_deref() {
+            let _: usize = conn.sadd(self.principal_key(principal), &id).await?;
         }
         session.mark_persisted();
         session.acknowledge_revision(captured.revision);
@@ -383,9 +427,15 @@ impl SessionStore for RedisStore {
 
     async fn destroy_session(&self, mut session: Session) -> Result {
         tracing::debug!("destroying session by id `{}`", session.id());
+        let principal = session.principal();
         let deletion = session.begin_delete().await?;
         let mut conn = self.conn.clone();
         let _: () = conn.del(self.key(deletion.id())).await?;
+        if let Some(principal) = principal {
+            let _: usize = conn
+                .srem(self.principal_key(&principal), deletion.id())
+                .await?;
+        }
         Ok(())
     }
 
@@ -423,6 +473,12 @@ impl SessionStore for RedisStore {
                 return Ok(());
             }
         }
+    }
+}
+
+impl PrincipalSessionStore for RedisStore {
+    async fn destroy_principal(&self, principal: &str) -> Result<u64> {
+        RedisStore::destroy_principal(self, principal).await
     }
 }
 

@@ -16,6 +16,7 @@ struct PostcardWireSession {
     id: String,
     expiry: Option<time::OffsetDateTime>,
     data: HashMap<String, String>,
+    principal: Option<String>,
 }
 
 #[test]

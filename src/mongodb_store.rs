@@ -7,7 +7,7 @@ use mongodb::options::{IndexOptions, ReadPreference};
 use mongodb::{Client, Collection, IndexModel};
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, Session, SessionStore};
+use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_COLLECTION: &str = "saysion_sessions";
 
@@ -72,6 +72,8 @@ struct SessionDoc {
     #[serde(rename = "_id")]
     id: String,
     expires_at: Option<BsonDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    principal: Option<String>,
     session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     touched: Option<TouchedExpiry>,
@@ -111,11 +113,10 @@ impl MongoDbStore {
         &self.collection
     }
 
-    /// Create a TTL index on `expires_at` so MongoDB will purge
-    /// expired sessions automatically. Idempotent — safe to call on
-    /// every startup.
+    /// Create a TTL index on `expires_at` and a sparse index on `principal`.
+    /// Idempotent — safe to call on every startup.
     pub async fn initialize(&self) -> Result {
-        let model = IndexModel::builder()
+        let ttl_model = IndexModel::builder()
             .keys(doc! { "expires_at": 1 })
             .options(
                 IndexOptions::builder()
@@ -123,8 +124,24 @@ impl MongoDbStore {
                     .build(),
             )
             .build();
-        self.coll().create_index(model).await?;
+        let principal_model = IndexModel::builder()
+            .keys(doc! { "principal": 1 })
+            .options(IndexOptions::builder().sparse(true).build())
+            .build();
+        self.coll()
+            .create_indexes([ttl_model, principal_model])
+            .await?;
         Ok(())
+    }
+
+    /// Destroy all stored sessions bound to `principal`, returning the number
+    /// of deleted documents.
+    pub async fn destroy_principal(&self, principal: &str) -> Result<u64> {
+        Ok(self
+            .coll()
+            .delete_many(doc! { "principal": principal })
+            .await?
+            .deleted_count)
     }
 
     /// Returns the exact number of stored sessions using the `_id` index.
@@ -166,6 +183,7 @@ impl SessionStore for MongoDbStore {
         let doc_value = SessionDoc {
             id: id.clone(),
             expires_at,
+            principal: captured.principal,
             session: captured.json,
             touched: None,
         };
@@ -256,6 +274,12 @@ impl SessionStore for MongoDbStore {
     }
 }
 
+impl PrincipalSessionStore for MongoDbStore {
+    async fn destroy_principal(&self, principal: &str) -> Result<u64> {
+        MongoDbStore::destroy_principal(self, principal).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +345,7 @@ mod tests {
         let touched_some = SessionDoc {
             id: id.clone(),
             expires_at: Some(expiry_datetime(&extended)),
+            principal: None,
             session: json.clone(),
             touched: Some(TouchedExpiry {
                 expiry: Some(extended),
@@ -337,6 +362,7 @@ mod tests {
         let touched_none = SessionDoc {
             id,
             expires_at: None,
+            principal: None,
             session: json,
             touched: Some(TouchedExpiry { expiry: None }),
         };
