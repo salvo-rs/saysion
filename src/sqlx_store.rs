@@ -804,27 +804,38 @@ mod mysql {
     /// migrations from returning a still-locked connection to the pool.
     struct MysqlMigrateLockGuard {
         conn: Option<sqlx::pool::PoolConnection<sqlx::MySql>>,
+        released: bool,
     }
 
     impl MysqlMigrateLockGuard {
+        fn new(conn: sqlx::pool::PoolConnection<sqlx::MySql>) -> Self {
+            Self {
+                conn: Some(conn),
+                released: false,
+            }
+        }
+
         fn conn_mut(&mut self) -> &mut sqlx::MySqlConnection {
             self.conn.as_mut().expect("migration connection active")
         }
 
         async fn release(mut self) -> Result {
-            if let Some(mut conn) = self.conn.take() {
-                let _: (Option<i64>,) = sqlx::query_as("SELECT RELEASE_LOCK(?)")
-                    .bind(MYSQL_MIGRATE_LOCK)
-                    .fetch_one(&mut *conn)
-                    .await?;
-            }
+            let _: (Option<i64>,) = sqlx::query_as("SELECT RELEASE_LOCK(?)")
+                .bind(MYSQL_MIGRATE_LOCK)
+                .fetch_one(self.conn_mut())
+                .await?;
+            // Disarm detach-on-drop only after the server confirms RELEASE_LOCK,
+            // so cancellation during the await still closes the connection.
+            self.released = true;
             Ok(())
         }
     }
 
     impl Drop for MysqlMigrateLockGuard {
         fn drop(&mut self) {
-            if let Some(conn) = self.conn.take() {
+            if !self.released
+                && let Some(conn) = self.conn.take()
+            {
                 let _ = conn.detach();
             }
         }
@@ -998,20 +1009,18 @@ mod mysql {
             let table = &self.sql.table;
             // Reuse this connection for DDL and metadata so a single-connection
             // pool never waits for itself while checking engine and charset,
-            // and serialize concurrent multi-alias migrations via GET_LOCK.
-            let mut connection = self.pool.acquire().await?;
+            // and guard it before awaiting GET_LOCK so cancellation cannot
+            // return a potentially locked connection to the pool.
+            let mut guard = MysqlMigrateLockGuard::new(self.pool.acquire().await?);
             let (acquired,): (Option<i64>,) = sqlx::query_as("SELECT GET_LOCK(?, ?)")
                 .bind(MYSQL_MIGRATE_LOCK)
                 .bind(MYSQL_MIGRATE_LOCK_TIMEOUT_SECS)
-                .fetch_one(&mut *connection)
+                .fetch_one(guard.conn_mut())
                 .await?;
             anyhow::ensure!(
                 acquired == Some(1),
                 "timed out waiting for MySQL session migration lock"
             );
-            let mut guard = MysqlMigrateLockGuard {
-                conn: Some(connection),
-            };
             let sql = format!(
                 "CREATE TABLE IF NOT EXISTS {table} (\
                     id VARCHAR(128) PRIMARY KEY NOT NULL, \
