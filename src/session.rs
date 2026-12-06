@@ -184,17 +184,59 @@ enum OutgoingCookie {
     Explicit(String),
 }
 
+const JSON_FORMAT_VERSION: u8 = 2;
+
 // Borrow exactly the persisted fields while their data revision is locked.
-// The representation matches Session for both JSON and postcard.
-#[derive(Serialize)]
+// JSON embeds a trailing `"v": 2` discriminator (after `"data"` so SQLx/Redis
+// prefix-based `touch_session` fast paths remain intact) to distinguish native
+// JSON values from legacy v1 string-encoded values; binary formats such as
+// postcard keep the 3-field `(id, expiry, data)` wire layout.
 struct WireSession<'a> {
     id: &'a str,
     expiry: Option<DateTime>,
     data: &'a HashMap<String, RawJson>,
 }
 
+pub(crate) fn serialize_wire_session<S: Serializer>(
+    id: &str,
+    expiry: Option<DateTime>,
+    data: &HashMap<String, RawJson>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    WireSession { id, expiry, data }.serialize(serializer)
+}
+
+impl Serialize for WireSession<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        if serializer.is_human_readable() {
+            let mut state = serializer.serialize_struct("Session", 4)?;
+            state.serialize_field("id", self.id)?;
+            state.serialize_field("expiry", &self.expiry)?;
+            state.serialize_field("data", self.data)?;
+            state.serialize_field("v", &JSON_FORMAT_VERSION)?;
+            state.end()
+        } else {
+            let mut state = serializer.serialize_struct("Session", 3)?;
+            state.serialize_field("id", self.id)?;
+            state.serialize_field("expiry", &self.expiry)?;
+            state.serialize_field("data", self.data)?;
+            state.end()
+        }
+    }
+}
+
 #[derive(Deserialize)]
-struct OwnedWireSession {
+struct OwnedJsonWireSession {
+    id: String,
+    expiry: Option<DateTime>,
+    data: HashMap<String, RawJson>,
+    #[serde(default)]
+    v: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct OwnedBinaryWireSession {
     id: String,
     expiry: Option<DateTime>,
     data: HashMap<String, RawJson>,
@@ -364,18 +406,46 @@ impl Serialize for Session {
 
 impl<'de> Deserialize<'de> for Session {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = OwnedWireSession::deserialize(deserializer)?;
+        let (id, expiry, data) = if deserializer.is_human_readable() {
+            let wire = OwnedJsonWireSession::deserialize(deserializer)?;
+            let data = match wire.v {
+                Some(JSON_FORMAT_VERSION) => wire.data,
+                None => {
+                    // Legacy v1 JSON stored every value as a JSON-encoded string
+                    // (e.g. `"42"`, `"\"alice\""`). Decode one string layer so
+                    // existing Redis/MongoDB/SQLx sessions migrate transparently.
+                    let mut migrated = HashMap::with_capacity(wire.data.len());
+                    for (key, raw) in wire.data {
+                        let inner: String =
+                            serde_json::from_str(raw.as_str()).map_err(serde::de::Error::custom)?;
+                        let value =
+                            RawJson::from_string(inner).map_err(serde::de::Error::custom)?;
+                        migrated.insert(key, value);
+                    }
+                    migrated
+                }
+                Some(version) => {
+                    return Err(serde::de::Error::custom(format!(
+                        "unsupported session JSON format version {version}"
+                    )));
+                }
+            };
+            (wire.id, wire.expiry, data)
+        } else {
+            let wire = OwnedBinaryWireSession::deserialize(deserializer)?;
+            (wire.id, wire.expiry, wire.data)
+        };
         let shared = OnceLock::new();
-        if !wire.data.is_empty() {
+        if !data.is_empty() {
             let id_chain = AppendChain::default();
-            id_chain.push(wire.id.clone());
+            id_chain.push(id.clone());
             let expiry_chain = AppendChain::default();
-            if wire.expiry.is_some() {
-                expiry_chain.push(wire.expiry);
+            if expiry.is_some() {
+                expiry_chain.push(expiry);
             }
             let _ = shared.set(Arc::new(SessionShared {
                 data: RwLock::new(SessionData {
-                    values: Arc::new(wire.data),
+                    values: Arc::new(data),
                     ..SessionData::default()
                 }),
                 id_chain,
@@ -384,8 +454,8 @@ impl<'de> Deserialize<'de> for Session {
             }));
         }
         Ok(Self {
-            unshared_id: Some(wire.id),
-            unshared_expiry: wire.expiry,
+            unshared_id: Some(id),
+            unshared_expiry: expiry,
             unshared_cookie: OutgoingCookie::None,
             unshared_metadata_changed: AtomicBool::new(false),
             shared,

@@ -274,7 +274,7 @@ async fn sqlite_touch_session_renews_expiry_without_overwriting_concurrent_data(
     // Fallback branch: reordered JSON keys written externally still update cleanly via json_set.
     let id = Session::id_from_cookie_value(&cookie)?;
     let reordered = serde_json::json!({
-        "data": { "cart": ["keyboard", "mouse", "monitor"] },
+        "data": { "cart": "[\"keyboard\",\"mouse\",\"monitor\"]" },
         "expiry": null,
         "id": id,
     })

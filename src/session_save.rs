@@ -9,11 +9,20 @@ use crate::{Result, Session, SessionConflict};
 /// Its JSON and postcard fields match [`Session`], but it has no mutation or
 /// lifecycle methods. Cloning it shares the immutable map via `Arc` without
 /// copying keys or values, and cannot modify the pending save's contents.
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone)]
 pub struct SessionSnapshot {
     id: String,
     expiry: Option<time::OffsetDateTime>,
     data: Arc<HashMap<String, RawJson>>,
+}
+
+impl serde::Serialize for SessionSnapshot {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        crate::session::serialize_wire_session(&self.id, self.expiry, &self.data, serializer)
+    }
 }
 
 impl std::fmt::Debug for SessionSnapshot {

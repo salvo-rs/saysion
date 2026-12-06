@@ -66,3 +66,47 @@ fn snapshot_json_and_postcard_match_session_wire_format() -> saysion::Result {
     );
     Ok(())
 }
+
+#[test]
+fn legacy_v1_json_sessions_migrate_transparently_and_upgrade_on_resave() -> saysion::Result {
+    let legacy = serde_json::json!({
+        "id": "legacy-session-id",
+        "expiry": null,
+        "data": {
+            "count": "42",
+            "name": "\"alice\"",
+            "profile": "{\"name\":\"alice\",\"roles\":[\"admin\",\"editor\"]}"
+        }
+    })
+    .to_string();
+
+    let loaded: Session = serde_json::from_str(&legacy)?;
+    assert_eq!(loaded.id(), "legacy-session-id");
+    assert_eq!(loaded.get::<u64>("count"), Some(42));
+    assert_eq!(loaded.get::<String>("name").as_deref(), Some("alice"));
+    assert_eq!(
+        loaded.get::<Profile>("profile"),
+        Some(Profile {
+            name: "alice".to_owned(),
+            roles: vec!["admin".to_owned(), "editor".to_owned()],
+        })
+    );
+
+    // Re-serializing upgrades the record to v2 without double-escaping.
+    let upgraded = serde_json::to_string(&loaded)?;
+    assert!(upgraded.contains(r#""v":2"#));
+    assert!(upgraded.contains(r#""count":42"#));
+    assert!(upgraded.contains(r#""name":"alice""#));
+    assert!(!upgraded.contains(r#"\"roles\""#));
+
+    // Unknown future versions must be rejected instead of silently misread.
+    let future = serde_json::json!({
+        "id": "future-session-id",
+        "expiry": null,
+        "data": { "count": 42 },
+        "v": 99
+    })
+    .to_string();
+    assert!(serde_json::from_str::<Session>(&future).is_err());
+    Ok(())
+}
