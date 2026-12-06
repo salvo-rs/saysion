@@ -236,28 +236,34 @@ impl SessionStore for RedisStore {
     }
 
     async fn store_session(&self, session: Session) -> Result<Option<String>> {
-        let id = session.id().to_string();
-        tracing::debug!("storing session by id `{}`", id);
         let attempt = session.persistence_attempt()?;
         let origin = attempt.origin.clone();
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
-        let (json, revision) = session.serialize_json()?;
+        let captured = session.serialize_json()?;
+        let id = captured.id.clone();
+        tracing::debug!("storing session by id `{}`", id);
         let mut write = session.begin_backend_write(&origin, true).await?;
         let mut conn = self.conn.clone();
         if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != id) {
-            let ttl = match session.expiry() {
+            let ttl = match captured.expiry {
                 // Expired rotations still verify the source and target atomically
                 // and revoke the source without creating a replacement record.
-                Some(_) => match session.expires_in() {
+                Some(_) => match captured.expires_in() {
                     Some(ttl) => i64::try_from(ttl_millis(ttl)?)?,
                     None => -1,
                 },
                 None => 0,
             };
-            let rotated =
-                eval_rotate(&mut conn, &self.key(old_id), &self.key(&id), &json, ttl).await?;
+            let rotated = eval_rotate(
+                &mut conn,
+                &self.key(old_id),
+                &self.key(&id),
+                &captured.json,
+                ttl,
+            )
+            .await?;
             if rotated == 0 {
                 return Err(crate::SessionConflict.into());
             }
@@ -266,7 +272,7 @@ impl SessionStore for RedisStore {
                     write.confirm_removed();
                     return Err(error);
                 }
-                session.acknowledge_revision(revision);
+                session.acknowledge_revision(captured.revision);
                 return Ok(None);
             }
             if let Err(error) = write.finish() {
@@ -276,11 +282,11 @@ impl SessionStore for RedisStore {
                 return Err(error);
             }
             session.mark_persisted();
-            session.acknowledge_revision(revision);
+            session.acknowledge_revision(captured.revision);
             return Ok(session.into_cookie_value());
         }
-        let ttl = session.expires_in();
-        if session.expiry().is_some() && ttl.is_none() {
+        let ttl = captured.expires_in();
+        if captured.expiry.is_some() && ttl.is_none() {
             if origin.is_some() {
                 let removed: usize = conn.del(self.key(&id)).await?;
                 if removed == 0 {
@@ -297,11 +303,11 @@ impl SessionStore for RedisStore {
                     return Err(error);
                 }
             }
-            session.acknowledge_revision(revision);
+            session.acknowledge_revision(captured.revision);
             return Ok(None);
         }
         let mut command = redis::cmd("SET");
-        command.arg(self.key(&id)).arg(&json);
+        command.arg(self.key(&id)).arg(&captured.json);
         if let Some(ttl) = ttl {
             let millis = ttl_millis(ttl)?;
             command.arg("PX").arg(millis);
@@ -318,27 +324,26 @@ impl SessionStore for RedisStore {
             return Err(error);
         }
         session.mark_persisted();
-        session.acknowledge_revision(revision);
+        session.acknowledge_revision(captured.revision);
         Ok(session.into_cookie_value())
     }
 
     async fn touch_session(&self, session: Session) -> Result<Option<String>> {
-        if session.persistence_origin()?.as_deref() != Some(session.id()) {
+        let Some(touch) = session.prepare_touch()? else {
             return self.store_session(session).await;
-        }
-        let id = session.id().to_string();
+        };
+        let id = touch.id.clone();
         tracing::debug!("touching session by id `{}`", id);
-        let attempt = session.persistence_attempt()?;
-        let origin = attempt.origin;
-        let ttl = match session.expiry() {
-            Some(_) => match session.expires_in() {
+        let origin = touch.origin.clone();
+        let ttl = match touch.expiry {
+            Some(_) => match touch.expires_in() {
                 Some(ttl) => i64::try_from(ttl_millis(ttl)?)?,
                 None => -1,
             },
             None => 0,
         };
         let id_json = serde_json::to_string(&id)?;
-        let expiry_json = serde_json::to_string(&session.expiry())?;
+        let expiry_json = serde_json::to_string(&touch.expiry)?;
         let expected_prefix = format!("{{\"id\":{id_json},\"expiry\":");
         let new_prefix = format!("{expected_prefix}{expiry_json}");
         let mut write = session.begin_backend_write(&origin, true).await?;

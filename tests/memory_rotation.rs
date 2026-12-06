@@ -64,16 +64,16 @@ async fn login_rotation_revokes_old_cookie_and_keeps_new_identity() -> saysion::
 }
 
 #[tokio::test]
-async fn clones_can_save_rotated_identity_but_cannot_rotate_back() -> saysion::Result {
+async fn clones_share_rotated_identity_while_primary_emits_cookie() -> saysion::Result {
     let store = MemoryStore::new();
     let old_cookie = store.store_session(Session::new()).await?.unwrap();
     let mut rotating = store.load_session(old_cookie.clone()).await?.unwrap();
-    let stale_clone = rotating.clone();
+    let sibling_clone = rotating.clone();
     rotating.regenerate();
+    assert_eq!(sibling_clone.id(), rotating.id());
     assert!(store.store_session(rotating.clone()).await?.is_none());
     let new_cookie = store.store_session(rotating).await?.unwrap();
-    let error = store.store_session(stale_clone).await.unwrap_err();
-    assert!(error.downcast_ref::<SessionConflict>().is_some());
+    assert!(store.store_session(sibling_clone).await?.is_none());
     assert!(store.load_session(old_cookie).await?.is_none());
     assert!(store.load_session(new_cookie).await?.is_some());
     Ok(())

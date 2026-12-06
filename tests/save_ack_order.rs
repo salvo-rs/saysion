@@ -141,6 +141,7 @@ fn rotation_keeps_stale_id_rejection_while_uncertainty_can_recover() -> Result {
     let mut rotating = source.clone();
     rotating.regenerate();
     let new = rotating.clone().prepare_save()?;
+    let rotated_id = new.session().id().to_owned();
     write(&mut records, &new)?;
     new.complete();
     assert!(old.validate_current().is_err());
@@ -150,7 +151,7 @@ fn rotation_keeps_stale_id_rejection_while_uncertainty_can_recover() -> Result {
     write(&mut records, &repair)?;
     repair.complete();
     assert!(!source.data_changed());
-    assert!(source.prepare_save().is_err());
+    assert_eq!(source.prepare_save()?.session().id(), rotated_id);
     Ok(())
 }
 

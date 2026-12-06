@@ -187,16 +187,17 @@ impl SessionStore for MemoryStore {
         tracing::debug!("storing session by id `{}`", session.id());
         let attempt = session.persistence_attempt()?;
         let (snapshot, revision) = session.persistence_snapshot();
+        let target_id = snapshot.id().to_owned();
         let mut write = session.begin_backend_write(&attempt.origin, false).await?;
         let origin = if attempt.origin.is_none() {
             None
         } else {
             session.persistence_origin()?
         };
-        let target_idx = shard_index(session.id());
+        let target_idx = shard_index(&target_id);
         let cross_shard_origin = origin
             .as_deref()
-            .filter(|old_id| *old_id != session.id())
+            .filter(|old_id| *old_id != target_id.as_str())
             .map(|old_id| (old_id, shard_index(old_id)))
             .filter(|&(_, old_idx)| old_idx != target_idx);
 
@@ -220,14 +221,14 @@ impl SessionStore for MemoryStore {
             };
             if session.is_destroyed()
                 || !source_state.records.contains_key(old_id)
-                || target_state.records.contains_key(session.id())
+                || target_state.records.contains_key(target_id.as_str())
             {
                 return Err(crate::SessionConflict.into());
             }
             let removed_origin = source_state.remove(old_id).ok_or(crate::SessionConflict)?;
-            let previous = target_state.insert(session.id(), snapshot.mark_loaded());
+            let previous = target_state.insert(&target_id, snapshot.mark_loaded());
             if let Err(error) = write.finish() {
-                let removed_target = target_state.remove(session.id());
+                let removed_target = target_state.remove(&target_id);
                 first_slot.sync_earliest(&first_guard);
                 second_slot.sync_earliest(&second_guard);
                 drop((second_guard, first_guard));
@@ -249,18 +250,22 @@ impl SessionStore for MemoryStore {
             {
                 return Err(crate::SessionConflict.into());
             }
-            if origin.as_deref() != Some(session.id()) && state.records.contains_key(session.id()) {
+            if origin.as_deref() != Some(target_id.as_str())
+                && state.records.contains_key(target_id.as_str())
+            {
                 return Err(crate::SessionConflict.into());
             }
-            let removed_origin =
-                if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != session.id()) {
-                    Some(state.remove(old_id).ok_or(crate::SessionConflict)?)
-                } else {
-                    None
-                };
-            let previous = state.insert(session.id(), snapshot.mark_loaded());
+            let removed_origin = if let Some(old_id) = origin
+                .as_deref()
+                .filter(|old_id| *old_id != target_id.as_str())
+            {
+                Some(state.remove(old_id).ok_or(crate::SessionConflict)?)
+            } else {
+                None
+            };
+            let previous = state.insert(&target_id, snapshot.mark_loaded());
             if let Err(error) = write.finish() {
-                let removed_target = state.remove(session.id());
+                let removed_target = state.remove(&target_id);
                 slot.sync_earliest(&state);
                 drop(state);
                 drop((removed_origin, previous, removed_target));
@@ -955,6 +960,46 @@ mod tests {
         store.clear_store().await.unwrap();
         assert_eq!(0, store.count().await);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn store_uses_captured_target_id_when_sibling_rotates_during_shard_lock_wait() -> Result {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let store = MemoryStore::new();
+        let mut session = Session::new();
+        session.insert("step", 1_u32)?;
+        let first_id = session.id().to_owned();
+        let mut sibling = session.clone();
+
+        // Hold the target shard's write lock so store_session suspends after
+        // capturing its snapshot but before inserting into the shard map.
+        let shard_guard = store.inner.shards[shard_index(&first_id)]
+            .lock
+            .write()
+            .await;
+        let mut save = Box::pin(store.store_session(session));
+        let first_poll = poll_fn(|cx| Poll::Ready(save.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending());
+
+        // Sibling rotates while store_session is waiting on the shard lock.
+        sibling.regenerate();
+        let second_id = sibling.id().to_owned();
+        assert_ne!(second_id, first_id);
+
+        drop(shard_guard);
+        let first_cookie = save.await?.expect("first save emits cookie for first_id");
+        assert_eq!(Session::id_from_cookie_value(&first_cookie)?, first_id);
+        let loaded = store
+            .load_session(first_cookie)
+            .await?
+            .expect("captured snapshot must be stored under first_id");
+        assert_eq!(loaded.id(), first_id);
+        assert_eq!(loaded.get::<u32>("step"), Some(1));
+        assert!(sibling.data_changed());
+        assert_eq!(store.count().await, 1);
         Ok(())
     }
 }
