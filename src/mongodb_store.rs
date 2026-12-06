@@ -190,18 +190,23 @@ impl SessionStore for MongoDbStore {
         let revision = captured.revision;
         let mut write = session.begin_backend_write(&origin, true).await?;
         if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != id) {
-            // Standalone MongoDB has no multi-document transactions. Revoke
-            // first, so any failure leaves the old credential unusable.
-            if self
-                .coll()
-                .delete_one(doc! { "_id": old_id })
-                .await?
-                .deleted_count
-                == 0
-            {
-                return Err(crate::SessionConflict.into());
-            }
+            // Standalone MongoDB has no multi-document transactions. Insert the
+            // replacement before deleting the source so concurrent
+            // `destroy_principal` never observes a gap where neither document
+            // exists; if the source was already revoked or rotated, clean up
+            // the replacement and report a conflict.
             self.coll().insert_one(&doc_value).await?;
+            match self.coll().delete_one(doc! { "_id": old_id }).await {
+                Ok(result) if result.deleted_count == 1 => {}
+                Ok(_) => {
+                    let _ = self.coll().delete_one(doc! { "_id": &id }).await;
+                    return Err(crate::SessionConflict.into());
+                }
+                Err(error) => {
+                    let _ = self.coll().delete_one(doc! { "_id": &id }).await;
+                    return Err(error.into());
+                }
+            }
         } else {
             if origin.is_some() {
                 let result = self

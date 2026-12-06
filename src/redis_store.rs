@@ -22,7 +22,7 @@ elseif ttl == 0 then
 end
 redis.call('DEL', KEYS[1])
 local ok, parsed = pcall(cjson.decode, old_raw)
-if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' and parsed.principal ~= '' then
+if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
     redis.call('ZREM', ARGV[8] .. parsed.principal, ARGV[3])
 end
 if ttl >= 0 and KEYS[3] ~= '' and ARGV[4] ~= '' then
@@ -42,7 +42,7 @@ if ttl >= 0 and KEYS[3] ~= '' and ARGV[4] ~= '' then
     end
 end
 return 1";
-const ROTATE_SHA1: &str = "582de889126326200d60dc570e7f9e95dfd1dcb7";
+const ROTATE_SHA1: &str = "f77d0d754ccfb9a6897fc39dfa5781e168661c92";
 const TOUCH_LUA: &str = "\
 local raw = redis.call('GET', KEYS[1])
 if not raw then
@@ -50,7 +50,7 @@ if not raw then
 end
 local ok, parsed = pcall(cjson.decode, raw)
 local pkey = ''
-if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' and parsed.principal ~= '' then
+if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
     pkey = ARGV[8] .. parsed.principal
 end
 local ttl = tonumber(ARGV[3])
@@ -92,7 +92,7 @@ if pkey ~= '' and ARGV[4] ~= '' then
     end
 end
 return 1";
-const TOUCH_SHA1: &str = "6faaffdd23e139cc4b984a25435c5f4ae607af93";
+const TOUCH_SHA1: &str = "84457e66c5b1e78ca6721cda1d6677fbc065ce0f";
 
 #[allow(clippy::too_many_arguments)]
 async fn eval_touch(
@@ -214,7 +214,7 @@ end
 local old_pkey = ''
 if old_raw then
     local ok, parsed = pcall(cjson.decode, old_raw)
-    if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' and parsed.principal ~= '' then
+    if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
         old_pkey = ARGV[8] .. parsed.principal
     end
 end
@@ -252,7 +252,7 @@ if KEYS[2] ~= '' and ARGV[4] ~= '' then
     end
 end
 return 1";
-const STORE_SHA1: &str = "abb2a2a3c4ffc4c770fe3176884123b0c45bea14";
+const STORE_SHA1: &str = "cc1c625727af8a73b3e3fd4863ce27624ff291f0";
 
 // Atomically delete a session key and remove its ID from whatever principal
 // ZSET is recorded inside the stored session JSON.
@@ -263,11 +263,11 @@ if not raw then
 end
 redis.call('DEL', KEYS[1])
 local ok, parsed = pcall(cjson.decode, raw)
-if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' and parsed.principal ~= '' then
+if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
     redis.call('ZREM', ARGV[2] .. parsed.principal, ARGV[1])
 end
 return 1";
-const DESTROY_SHA1: &str = "474e4a348f2927b33abd87830800af1b12f8fd3c";
+const DESTROY_SHA1: &str = "d6ed88e677285b37e3082dfa2f6046b605f745e4";
 
 // Atomically prune expired members, pop up to ARGV[2] live IDs from the
 // principal ZSET, and UNLINK their session keys without removing concurrent
