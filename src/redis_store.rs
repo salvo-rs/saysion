@@ -553,6 +553,9 @@ impl SessionStore for RedisStore {
         };
         let id = touch.id.clone();
         tracing::debug!("touching session by id `{}`", id);
+        let principal = session
+            .persisted_principal()
+            .or_else(|| session.principal());
         let origin = touch.origin.clone();
         let ttl = match touch.expiry {
             Some(_) => match touch.expires_in() {
@@ -589,6 +592,11 @@ impl SessionStore for RedisStore {
                 write.confirm_removed();
                 return Err(error);
             }
+            if let Some(principal) = principal {
+                let pkey = self.principal_key(&principal);
+                let _ = eval_principal_update(&mut conn, &pkey, "", &id, "", 0, now_unix_millis())
+                    .await?;
+            }
             return Ok(None);
         }
         if let Err(error) = write.finish() {
@@ -596,6 +604,19 @@ impl SessionStore for RedisStore {
             let _: () = conn.del(self.key(&id)).await?;
             write.confirm_removed();
             return Err(error);
+        }
+        if let Some(principal) = principal {
+            let pkey = self.principal_key(&principal);
+            let _ = eval_principal_update(
+                &mut conn,
+                "",
+                &pkey,
+                "",
+                &id,
+                principal_score(touch.expiry),
+                now_unix_millis(),
+            )
+            .await?;
         }
         session.mark_persisted();
         Ok(session.into_cookie_value())

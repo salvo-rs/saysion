@@ -462,8 +462,48 @@ impl<'de> Deserialize<'de> for Session {
             };
             (wire.id, wire.expiry, data, wire.principal)
         } else {
-            let wire = OwnedBinaryWireSession::deserialize(deserializer)?;
-            (wire.id, wire.expiry, wire.data, None)
+            struct BinarySessionVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for BinarySessionVisitor {
+                type Value = (
+                    String,
+                    Option<DateTime>,
+                    HashMap<String, RawJson>,
+                    Option<String>,
+                );
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a binary session tuple")
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let id = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                    let expiry = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                    let data = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                    let principal = match seq.next_element::<u8>() {
+                        Ok(Some(POSTCARD_PRINCIPAL_TAG)) => Some(
+                            seq.next_element::<String>()?
+                                .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?,
+                        ),
+                        Ok(Some(_)) => {
+                            return Err(serde::de::Error::custom("invalid session principal tag"));
+                        }
+                        Ok(None) | Err(_) => None,
+                    };
+                    Ok((id, expiry, data, principal))
+                }
+            }
+
+            deserializer.deserialize_tuple(5, BinarySessionVisitor)?
         };
         Ok(Self::from_wire_parts(id, expiry, data, principal))
     }

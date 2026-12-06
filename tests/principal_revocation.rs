@@ -69,9 +69,11 @@ async fn sqlite_store_supports_principal_revocation() -> saysion::Result {
 
 #[test]
 fn cookie_stores_decode_legacy_three_field_postcard_and_roundtrip_principal() -> saysion::Result {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-    use saysion::{ClientSessionCodec, CookieStore};
     use std::collections::HashMap;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use saysion::{ClientSessionCodec, CookieStore};
 
     #[derive(serde::Serialize)]
     struct LegacyThreeFieldCookie<'a> {
@@ -113,5 +115,49 @@ fn cookie_stores_decode_legacy_three_field_postcard_and_roundtrip_principal() ->
     let decoded = store.decode_session(&cookie)?.unwrap();
     assert_eq!(decoded.principal().as_deref(), Some("acct:42"));
     assert_eq!(decoded.get::<String>("role").as_deref(), Some("owner"));
+    Ok(())
+}
+
+#[test]
+fn public_postcard_serde_preserves_principal_and_decodes_legacy_three_field() -> saysion::Result {
+    use std::collections::HashMap;
+
+    #[derive(serde::Serialize)]
+    struct LegacyThreeFieldSession<'a> {
+        id: &'a str,
+        expiry: Option<time::OffsetDateTime>,
+        data: HashMap<&'a str, &'a str>,
+    }
+
+    let mut bound = Session::new();
+    bound.set_principal("user:alice");
+    bound.insert("role", "admin")?;
+    let encoded = postcard::to_stdvec(&bound)?;
+    let decoded: Session = postcard::from_bytes(&encoded)?;
+    assert_eq!(decoded.id(), bound.id());
+    assert_eq!(decoded.principal().as_deref(), Some("user:alice"));
+    assert_eq!(decoded.get::<String>("role").as_deref(), Some("admin"));
+
+    let mut unbound = Session::new();
+    unbound.insert("k", "v")?;
+    let unbound_bytes = postcard::to_stdvec(&unbound)?;
+    let decoded_unbound: Session = postcard::from_bytes(&unbound_bytes)?;
+    assert_eq!(decoded_unbound.principal(), None);
+    assert_eq!(decoded_unbound.get::<String>("k").as_deref(), Some("v"));
+
+    let legacy = LegacyThreeFieldSession {
+        id: "legacy-postcard-id",
+        expiry: None,
+        data: HashMap::from([("user", "\"bob\"")]),
+    };
+    let legacy_bytes = postcard::to_stdvec(&legacy)?;
+    let decoded_legacy: Session = postcard::from_bytes(&legacy_bytes)?;
+    assert_eq!(decoded_legacy.id(), "legacy-postcard-id");
+    assert_eq!(decoded_legacy.principal(), None);
+    assert_eq!(decoded_legacy.get::<String>("user").as_deref(), Some("bob"));
+
+    let mut bad_trailing = legacy_bytes;
+    bad_trailing.push(0x00);
+    assert!(postcard::from_bytes::<Session>(&bad_trailing).is_err());
     Ok(())
 }

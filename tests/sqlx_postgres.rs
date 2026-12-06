@@ -260,7 +260,9 @@ async fn pg_reuses_indexes_with_compatible_cleanup_keys() {
         let store = SqlxPostgresStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
         store.migrate().await.unwrap();
         let (indexes,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM pg_index WHERE indrelid=to_regclass($1) AND NOT indisprimary",
+            "SELECT COUNT(*) FROM pg_index AS i JOIN pg_class AS c ON c.oid = i.indexrelid \
+             WHERE i.indrelid = to_regclass($1) AND NOT i.indisprimary \
+             AND c.relname NOT LIKE 'saysion_principal_%'",
         )
         .bind(&table)
         .fetch_one(&pool)

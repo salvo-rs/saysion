@@ -1190,41 +1190,12 @@ mod mysql {
                     id VARCHAR(128) PRIMARY KEY NOT NULL, \
                     expires BIGINT NULL, \
                     session TEXT CHARACTER SET utf8mb4 NOT NULL, \
-                    principal VARCHAR(255) CHARACTER SET utf8mb4 NULL\
+                    principal VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL\
                 ) ENGINE=InnoDB"
             );
             sqlx::query(AssertSqlSafe(sql))
                 .execute(guard.conn_mut())
                 .await?;
-            let principal_col = sqlx::query(AssertSqlSafe(format!(
-                "SHOW COLUMNS FROM {table} LIKE 'principal'"
-            )))
-            .fetch_optional(guard.conn_mut())
-            .await?;
-            if principal_col.is_none() {
-                sqlx::query(AssertSqlSafe(format!(
-                    "ALTER TABLE {table} ADD COLUMN principal VARCHAR(255) CHARACTER SET utf8mb4 NULL"
-                )))
-                .execute(guard.conn_mut())
-                .await?;
-            }
-            let principal_idx_sql = format!(
-                "CREATE INDEX {} ON {} (principal)",
-                principal_index_name(table),
-                table
-            );
-            if let Err(error) = sqlx::query(AssertSqlSafe(principal_idx_sql))
-                .execute(guard.conn_mut())
-                .await
-            {
-                let duplicate = error
-                    .as_database_error()
-                    .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-                    .is_some_and(|error| error.number() == 1061);
-                if !duplicate {
-                    return Err(error.into());
-                }
-            }
             let (database, name) = table_status_target(table);
             let statuses = sqlx::query(AssertSqlSafe(format!(
                 "SHOW TABLE STATUS {database} WHERE Name = ?"
@@ -1267,6 +1238,35 @@ mod mysql {
                 return Err(crate::SessionError::invalid_input(
                     "MySQL session column must use utf8mb4; migrate the existing column explicitly before using this store",
                 ));
+            }
+            let principal_col = sqlx::query(AssertSqlSafe(format!(
+                "SHOW COLUMNS FROM {table} LIKE 'principal'"
+            )))
+            .fetch_optional(guard.conn_mut())
+            .await?;
+            if principal_col.is_none() {
+                sqlx::query(AssertSqlSafe(format!(
+                    "ALTER TABLE {table} ADD COLUMN principal VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL"
+                )))
+                .execute(guard.conn_mut())
+                .await?;
+            }
+            let principal_idx_sql = format!(
+                "CREATE INDEX {} ON {} (principal)",
+                principal_index_name(table),
+                table
+            );
+            if let Err(error) = sqlx::query(AssertSqlSafe(principal_idx_sql))
+                .execute(guard.conn_mut())
+                .await
+            {
+                let duplicate = error
+                    .as_database_error()
+                    .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+                    .is_some_and(|error| error.number() == 1061);
+                if !duplicate {
+                    return Err(error.into());
+                }
             }
             if !has_expiry_index(guard.conn_mut(), table).await? {
                 let sql = format!(
