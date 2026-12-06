@@ -58,6 +58,7 @@ mod session;
 mod session_lifecycle;
 mod session_save;
 mod session_store;
+#[cfg(feature = "signed-cookie")]
 mod signed_cookie_store;
 
 #[cfg(feature = "encrypted-cookie")]
@@ -80,6 +81,7 @@ pub use session::Session;
 pub use session_lifecycle::{SessionDeleteGuard, SessionWriteGuard};
 pub use session_save::{SessionSave, SessionSnapshot};
 pub use session_store::{ClientSessionCodec, SessionConflict, SessionStore, StoreCapabilities};
+#[cfg(feature = "signed-cookie")]
 pub use signed_cookie_store::SignedCookieStore;
 
 #[cfg(feature = "encrypted-cookie")]
@@ -95,8 +97,15 @@ pub use sqlx_store::SqlxPostgresStore;
 #[cfg(feature = "sqlx-sqlite")]
 pub use sqlx_store::SqlxSqliteStore;
 
+#[doc(hidden)]
+#[deprecated(note = "depend on `base64` directly instead of `saysion::base64`")]
 pub use base64;
-pub use blake3;
+#[cfg(feature = "signed-cookie")]
+#[doc(hidden)]
+#[deprecated(note = "depend on `hmac` directly instead of `saysion::hmac`")]
 pub use hmac;
+#[cfg(feature = "signed-cookie")]
+#[doc(hidden)]
+#[deprecated(note = "depend on `sha2` directly instead of `saysion::sha2`")]
 pub use sha2;
 pub use time;

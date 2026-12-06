@@ -685,7 +685,7 @@ impl Session {
     /// format is not recognized. Standard server-side cookies must encode
     /// exactly 64 bytes as 88 characters of canonical padded Base64. Other
     /// lengths are rejected before decoding, using a fixed-size stack buffer.
-    /// Client-side [`crate::CookieStore`] and [`crate::SignedCookieStore`] use
+    /// Client-side [`crate::CookieStore`] and `SignedCookieStore` use
     /// separate, variable-length formats and do not use this parser.
     ///
     /// # Example

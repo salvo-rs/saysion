@@ -1,6 +1,6 @@
 use saysion::{
     ClientSessionCodec, CookieStore, MemoryStore, Session, SessionConflict, SessionStore,
-    SignedCookieStore, StoreCapabilities,
+    StoreCapabilities,
 };
 
 #[test]
@@ -15,9 +15,12 @@ fn stores_report_server_or_client_capabilities() -> saysion::Result {
     assert!(cookie.capabilities().is_client_side());
     assert!(!cookie.capabilities().is_server_side());
 
-    let signed = SignedCookieStore::new([42; 32])?;
-    assert_eq!(signed.capabilities(), StoreCapabilities::CLIENT_SIDE);
-    assert!(signed.capabilities().is_client_side());
+    #[cfg(feature = "signed-cookie")]
+    {
+        let signed = saysion::SignedCookieStore::new([42; 32])?;
+        assert_eq!(signed.capabilities(), StoreCapabilities::CLIENT_SIDE);
+        assert!(signed.capabilities().is_client_side());
+    }
 
     #[cfg(feature = "encrypted-cookie")]
     {
@@ -54,7 +57,8 @@ fn roundtrip_codec<C: ClientSessionCodec>(codec: &C) -> saysion::Result {
 #[test]
 fn synchronous_client_session_codecs_roundtrip_and_reject_destroyed() -> saysion::Result {
     roundtrip_codec(&CookieStore::new())?;
-    roundtrip_codec(&SignedCookieStore::new([11; 32])?)?;
+    #[cfg(feature = "signed-cookie")]
+    roundtrip_codec(&saysion::SignedCookieStore::new([11; 32])?)?;
     #[cfg(feature = "encrypted-cookie")]
     roundtrip_codec(&saysion::EncryptedCookieStore::new([22; 32])?)?;
     Ok(())

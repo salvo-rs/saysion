@@ -20,8 +20,8 @@ authors = [
 async-trait = "0.1"
 rand = "0.9"
 base64 = "0.22"
-sha2 = "0.10"
-hmac = "0.12"
+sha2 = { version = "0.10", optional = true }
+hmac = { version = "0.12", optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
@@ -50,7 +50,8 @@ mongodb = { version = "3", optional = true }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio"], optional = true }
 
 [features]
-default = []
+default = ["signed-cookie"]
+signed-cookie = ["dep:hmac", "dep:sha2"]
 encrypted-cookie = ["dep:chacha20poly1305"]
 redis = ["dep:redis", "dep:tokio"]
 mongodb = ["dep:mongodb", "dep:tokio", "dep:ctutils", "dep:rustls", "dep:rustls-webpki", "dep:webpki-roots"]

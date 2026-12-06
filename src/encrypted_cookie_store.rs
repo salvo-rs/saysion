@@ -25,7 +25,7 @@ const MAX_BINARY_LEN: usize = (MAX_VALUE_LEN - PREFIX.len()) / 4 * 3;
 ///
 /// Enabled by the `encrypted-cookie` Cargo feature.
 ///
-/// Unlike [`crate::CookieStore`] and [`crate::SignedCookieStore`], session
+/// Unlike [`crate::CookieStore`] and `SignedCookieStore`, session
 /// identifiers, expiry timestamps, and data values are encrypted before leaving
 /// the server and cannot be read or forged by clients. Each `store_session` call
 /// generates a fresh 192-bit random nonce and derives a dedicated 256-bit AEAD
@@ -289,11 +289,14 @@ mod tests {
     #[tokio::test]
     async fn rejects_tampering_cross_format_context_mismatch_and_destroyed_saves() -> Result {
         let store = EncryptedCookieStore::new(KEY)?;
-        let signed = crate::SignedCookieStore::new(KEY)?
-            .store_session(Session::new())
-            .await?
-            .unwrap();
-        assert!(store.load_session(signed).await?.is_none());
+        #[cfg(feature = "signed-cookie")]
+        {
+            let signed = crate::SignedCookieStore::new(KEY)?
+                .store_session(Session::new())
+                .await?
+                .unwrap();
+            assert!(store.load_session(signed).await?.is_none());
+        }
 
         let cookie = store.store_session(Session::new()).await?.unwrap();
         let wrong_key = EncryptedCookieStore::new([11; 32])?;
