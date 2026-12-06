@@ -98,7 +98,4 @@ pub use sqlx_store::SqlxPostgresStore;
 #[cfg(feature = "sqlx-sqlite")]
 pub use sqlx_store::SqlxSqliteStore;
 
-#[doc(hidden)]
-#[deprecated(note = "depend on `base64` directly instead of `saysion::base64`")]
-pub use base64;
 pub use time;
