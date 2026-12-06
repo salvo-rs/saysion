@@ -4,7 +4,7 @@ use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-use saysion::{Result, Session, SessionConflict, SessionStore, async_trait};
+use saysion::{Result, Session, SessionConflict, SessionStore};
 
 #[derive(Default)]
 struct CustomStore {
@@ -18,7 +18,6 @@ struct Gate {
     resume: tokio::sync::Notify,
 }
 
-#[async_trait]
 impl SessionStore for CustomStore {
     async fn load_session(&self, cookie: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie)?;

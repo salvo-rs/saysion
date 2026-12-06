@@ -47,7 +47,6 @@
 )]
 
 pub use anyhow::Error;
-pub use async_trait::async_trait;
 /// An anyhow::Result with default return type of ()
 pub type Result<T = ()> = std::result::Result<T, Error>;
 
@@ -80,7 +79,9 @@ pub use memory_store::MemoryStore;
 pub use session::Session;
 pub use session_lifecycle::{SessionDeleteGuard, SessionWriteGuard};
 pub use session_save::{SessionSave, SessionSnapshot};
-pub use session_store::{ClientSessionCodec, SessionConflict, SessionStore, StoreCapabilities};
+pub use session_store::{
+    ClientSessionCodec, DynSessionStore, SessionConflict, SessionStore, StoreCapabilities,
+};
 #[cfg(feature = "signed-cookie")]
 pub use signed_cookie_store::SignedCookieStore;
 

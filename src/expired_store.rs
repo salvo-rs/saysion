@@ -1,7 +1,9 @@
 //! Common trait for session backends that accumulate expired records and
 //! require periodic bounded cleanup.
 
-use crate::{MemoryStore, Result, SessionStore, async_trait};
+use std::future::Future;
+
+use crate::{MemoryStore, Result, SessionStore};
 
 /// A [`SessionStore`] whose expired records require explicit periodic reaping.
 ///
@@ -11,20 +13,20 @@ use crate::{MemoryStore, Result, SessionStore, async_trait};
 /// cleanup batch removes them; implementing `ExpiredSessionStore` allows
 /// generic background tasks or middleware schedulers to drive cleanup across
 /// any such backend uniformly.
-#[async_trait]
-pub trait ExpiredSessionStore: SessionStore {
+pub trait ExpiredSessionStore: SessionStore + Sync {
     /// Remove up to `limit` expired session records (`1..=10_000`) and return
     /// the number of records removed.
-    async fn cleanup_batch(&self, limit: u32) -> Result<u64>;
+    fn cleanup_batch(&self, limit: u32) -> impl Future<Output = Result<u64>> + Send;
 
     /// Remove up to 1,000 expired session records in one bounded batch.
-    async fn cleanup(&self) -> Result {
-        self.cleanup_batch(1_000).await?;
-        Ok(())
+    fn cleanup(&self) -> impl Future<Output = Result> + Send {
+        async move {
+            self.cleanup_batch(1_000).await?;
+            Ok(())
+        }
     }
 }
 
-#[async_trait]
 impl ExpiredSessionStore for MemoryStore {
     async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
         MemoryStore::cleanup_batch(self, limit).await
@@ -36,7 +38,6 @@ impl ExpiredSessionStore for MemoryStore {
 }
 
 #[cfg(feature = "sqlx-postgres")]
-#[async_trait]
 impl ExpiredSessionStore for crate::SqlxPostgresStore {
     async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
         crate::SqlxPostgresStore::cleanup_batch(self, limit).await
@@ -48,7 +49,6 @@ impl ExpiredSessionStore for crate::SqlxPostgresStore {
 }
 
 #[cfg(feature = "sqlx-sqlite")]
-#[async_trait]
 impl ExpiredSessionStore for crate::SqlxSqliteStore {
     async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
         crate::SqlxSqliteStore::cleanup_batch(self, limit).await
@@ -60,7 +60,6 @@ impl ExpiredSessionStore for crate::SqlxSqliteStore {
 }
 
 #[cfg(feature = "sqlx-mysql")]
-#[async_trait]
 impl ExpiredSessionStore for crate::SqlxMySqlStore {
     async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
         crate::SqlxMySqlStore::cleanup_batch(self, limit).await

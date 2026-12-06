@@ -5,7 +5,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities, async_trait};
+use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities};
 
 const PREFIX: &str = "s1.";
 const DOMAIN: &[u8] = b"saysion:signed-cookie:v1:";
@@ -179,7 +179,6 @@ impl ClientSessionCodec for SignedCookieStore {
     }
 }
 
-#[async_trait]
 impl SessionStore for SignedCookieStore {
     fn capabilities(&self) -> StoreCapabilities {
         StoreCapabilities::CLIENT_SIDE

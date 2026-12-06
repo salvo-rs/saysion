@@ -1,4 +1,4 @@
-use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities, async_trait};
+use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
 const MAX_VALUE_LEN: usize = 3800;
@@ -116,7 +116,6 @@ impl ClientSessionCodec for CookieStore {
     }
 }
 
-#[async_trait]
 impl SessionStore for CookieStore {
     fn capabilities(&self) -> StoreCapabilities {
         StoreCapabilities::CLIENT_SIDE

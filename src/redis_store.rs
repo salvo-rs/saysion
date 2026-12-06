@@ -5,7 +5,7 @@
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{AsyncCommands, Client};
 
-use crate::{Result, Session, SessionStore, async_trait};
+use crate::{Result, Session, SessionStore};
 
 const DEFAULT_PREFIX: &str = "saysion/";
 const SCAN_BATCH_SIZE: usize = 256;
@@ -222,7 +222,6 @@ impl RedisStore {
     }
 }
 
-#[async_trait]
 impl SessionStore for RedisStore {
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie_value)?;
