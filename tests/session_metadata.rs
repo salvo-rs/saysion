@@ -85,3 +85,57 @@ async fn metadata_only_expiry_changes_are_saved() -> saysion::Result {
     assert!(!loaded.data_changed());
     Ok(())
 }
+
+#[tokio::test]
+async fn save_completion_uses_captured_identity_and_preserves_later_clone_edits() -> saysion::Result
+{
+    // 1. A clone rotating during an in-flight save must not have its unpersisted
+    // ID marked persisted or its unpersisted cookie emitted by the older write.
+    let mut fresh = Session::new();
+    fresh.insert("step", 1_u32)?;
+    let first_id = fresh.id().to_owned();
+    let mut sibling = fresh.clone();
+
+    let first_save = fresh.prepare_save()?;
+    let first_guard = first_save.begin_write().await?;
+    assert_eq!(first_save.session().id(), first_id);
+
+    // Sibling rotates while first_save is awaiting backend I/O.
+    sibling.regenerate();
+    let second_id = sibling.id().to_owned();
+    assert_ne!(second_id, first_id);
+
+    // Completing first_save must emit the cookie for first_id (not second_id),
+    // record first_id as persisted, and keep the pending rotation dirty.
+    let first_cookie = first_save
+        .complete_with_guard(first_guard)?
+        .expect("fresh first save emits cookie matching first_id");
+    assert_eq!(Session::id_from_cookie_value(&first_cookie)?, first_id);
+    assert!(sibling.data_changed());
+    assert!(sibling.needs_persist());
+
+    // A follow-up save on sibling still rotates from first_id -> second_id.
+    let rotation_save = sibling.clone().prepare_save()?;
+    assert_eq!(rotation_save.origin(), Some(first_id.as_str()));
+    assert_eq!(rotation_save.session().id(), second_id);
+    let rotation_guard = rotation_save.begin_write().await?;
+    assert!(rotation_save.complete_with_guard(rotation_guard)?.is_none());
+
+    // 2. A clone calling set_expiry() after a save snapshot is captured must
+    // remain dirty after the earlier save completes.
+    let store = MemoryStore::new();
+    let cookie = store.store_session(Session::new()).await?.unwrap();
+    let loaded = store.load_session(cookie).await?.unwrap();
+    let mut expiry_editor = loaded.clone();
+
+    let pending = loaded.prepare_save()?;
+    let pending_guard = pending.begin_write().await?;
+    expiry_editor.set_expiry(time::OffsetDateTime::now_utc() + time::Duration::HOUR);
+    assert!(pending.complete_with_guard(pending_guard)?.is_none());
+    assert!(
+        expiry_editor.data_changed(),
+        "expiry edit made after snapshot capture must remain dirty"
+    );
+    assert!(expiry_editor.needs_persist());
+    Ok(())
+}

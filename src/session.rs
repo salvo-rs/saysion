@@ -72,12 +72,21 @@ impl<T> AppendChain<T> {
 struct SessionData {
     values: Arc<HashMap<String, String>>,
     cookie: OutgoingCookie,
+    cookie_generation: u64,
     rotation_from: Option<String>,
     revision: u64,
     persisted_revision: u64,
     active_saves: usize,
     overlapping_saves: bool,
     uncertain_save: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CapturedWrite {
+    target_id: String,
+    rotation_from: Option<String>,
+    cookie_generation: u64,
+    cookie: OutgoingCookie,
 }
 
 /// Consolidated shared state for a session and its request-local clones.
@@ -93,7 +102,6 @@ pub(crate) struct SessionShared {
     initial_identity: OnceLock<(String, String)>,
     id_chain: AppendChain<String>,
     expiry_chain: AppendChain<Option<DateTime>>,
-    metadata_changed: AtomicBool,
     creation_claimed: AtomicBool,
     pub(crate) destroy: AtomicBool,
     lifecycle: crate::session_lifecycle::Lifecycle,
@@ -102,6 +110,17 @@ pub(crate) struct SessionShared {
 impl SessionShared {
     fn initial_pair(&self) -> &(String, String) {
         self.initial_identity.get_or_init(generate_server_identity)
+    }
+
+    fn current_id(&self) -> &str {
+        match self.id_chain.latest() {
+            Some(id) => id.as_str(),
+            None => &self.initial_pair().1,
+        }
+    }
+
+    fn current_expiry(&self) -> Option<DateTime> {
+        self.expiry_chain.latest().copied().flatten()
     }
 }
 
@@ -172,7 +191,6 @@ impl SaveRevision {
             data.persisted_revision = self.revision;
             data.uncertain_save = false;
         }
-        shared.metadata_changed.store(false, Ordering::Release);
         data.active_saves -= 1;
     }
 }
@@ -257,6 +275,7 @@ pub struct Session {
     unshared_cookie: OutgoingCookie,
     unshared_metadata_changed: AtomicBool,
     shared: OnceLock<Arc<SessionShared>>,
+    captured_write: std::sync::Mutex<Option<CapturedWrite>>,
     owns_cookie: bool,
     fresh: bool,
 }
@@ -318,6 +337,7 @@ impl<'de> Deserialize<'de> for Session {
             unshared_cookie: OutgoingCookie::None,
             unshared_metadata_changed: AtomicBool::new(false),
             shared,
+            captured_write: std::sync::Mutex::new(None),
             owns_cookie: true,
             fresh: false,
         })
@@ -346,6 +366,7 @@ impl Clone for Session {
             unshared_cookie: OutgoingCookie::None,
             unshared_metadata_changed: AtomicBool::new(false),
             shared,
+            captured_write: std::sync::Mutex::new(None),
             owns_cookie: false,
             fresh: self.fresh,
         }
@@ -382,19 +403,31 @@ impl Session {
             if self.unshared_expiry.is_some() {
                 expiry_chain.push(self.unshared_expiry);
             }
+            let initial_revision =
+                u64::from(self.unshared_metadata_changed.load(Ordering::Acquire));
             Arc::new(SessionShared {
                 data: RwLock::new(SessionData {
                     cookie: self.unshared_cookie.clone(),
+                    revision: initial_revision,
                     ..SessionData::default()
                 }),
                 id_chain,
                 expiry_chain,
-                metadata_changed: AtomicBool::new(
-                    self.unshared_metadata_changed.load(Ordering::Acquire),
-                ),
                 ..SessionShared::default()
             })
         })
+    }
+
+    fn record_captured_write(&self, target_id: &str, data: &SessionData) {
+        *self
+            .captured_write
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(CapturedWrite {
+            target_id: target_id.to_owned(),
+            rotation_from: data.rotation_from.clone(),
+            cookie_generation: data.cookie_generation,
+            cookie: data.cookie.clone(),
+        });
     }
 
     /// An independent persistence snapshot; request-local clones remain shared.
@@ -443,6 +476,7 @@ impl Session {
             unshared_cookie: OutgoingCookie::None,
             unshared_metadata_changed: AtomicBool::new(false),
             shared,
+            captured_write: std::sync::Mutex::new(None),
             owns_cookie: true,
             fresh: false,
         }
@@ -455,8 +489,10 @@ impl Session {
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        let id = shared.current_id().to_owned();
         let values = Arc::clone(&data.values);
         let revision = SaveRevision::capture(shared, &mut data);
+        self.record_captured_write(&id, &data);
         drop(data);
         (self.snapshot_values(values), revision)
     }
@@ -465,13 +501,13 @@ impl Session {
         &self,
         encode: impl FnOnce(&WireSession<'_>) -> Result<T, E>,
     ) -> Result<(T, SaveRevision), E> {
-        let id = self.id();
-        let expiry = self.expiry().copied();
         let shared = self.shared();
         let mut data = shared
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        let id = shared.current_id();
+        let expiry = shared.current_expiry();
         let wire = WireSession {
             id,
             expiry,
@@ -479,6 +515,7 @@ impl Session {
         };
         let payload = encode(&wire)?;
         let revision = SaveRevision::capture(shared, &mut data);
+        self.record_captured_write(id, &data);
         Ok((payload, revision))
     }
 
@@ -543,21 +580,32 @@ impl Session {
     }
 
     pub(crate) fn mark_persisted(&self) {
-        let current_id = self.id().to_owned();
         let shared = self.shared();
-        let rotation_from = shared
-            .data
-            .read()
+        let captured = self
+            .captured_write
+            .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .rotation_from
             .clone();
+        let mut data = shared
+            .data
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let (target_id, captured_rotation_from) = match captured {
+            Some(c) => (c.target_id, c.rotation_from),
+            None => (shared.current_id().to_owned(), data.rotation_from.clone()),
+        };
         let mut origin = shared
             .persisted_id
             .write()
             .unwrap_or_else(|error| error.into_inner());
         // Never let a late update completion roll back a rotated identity.
-        if origin.is_none() || rotation_from.as_deref() == origin.as_deref() {
-            *origin = Some(current_id);
+        if origin.is_none() || captured_rotation_from.as_deref() == origin.as_deref() {
+            *origin = Some(target_id.clone());
+        }
+        // If a sibling clone rotated while this write was in flight, record
+        // this confirmed target as the pending rotation's persisted origin.
+        if shared.current_id() != target_id && origin.as_deref() == Some(target_id.as_str()) {
+            data.rotation_from = Some(target_id);
         }
     }
 
@@ -631,15 +679,16 @@ impl Session {
     }
 
     pub(crate) fn immutable_snapshot(&self) -> (crate::SessionSnapshot, SaveRevision) {
-        let id = self.id().to_owned();
-        let expiry = self.expiry().copied();
         let shared = self.shared();
         let mut data = shared
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let snapshot = crate::SessionSnapshot::new(id, expiry, Arc::clone(&data.values));
+        let id = shared.current_id().to_owned();
+        let expiry = shared.current_expiry();
+        let snapshot = crate::SessionSnapshot::new(id.clone(), expiry, Arc::clone(&data.values));
         let revision = SaveRevision::capture(shared, &mut data);
+        self.record_captured_write(&id, &data);
         (snapshot, revision)
     }
 
@@ -730,7 +779,6 @@ impl Session {
                         .persisted_id
                         .get_mut()
                         .unwrap_or_else(|error| error.into_inner()) = Some(expected.clone());
-                    *unique.metadata_changed.get_mut() = false;
                     *unique.creation_claimed.get_mut() = false;
                     *unique.destroy.get_mut() = false;
                     unique.lifecycle = crate::session_lifecycle::Lifecycle::default();
@@ -782,6 +830,7 @@ impl Session {
         self.unshared_cookie = OutgoingCookie::None;
         self.unshared_metadata_changed = AtomicBool::new(false);
         self.shared = shared;
+        self.captured_write = std::sync::Mutex::new(None);
         self.owns_cookie = true;
         self.fresh = false;
         Ok(Some(self))
@@ -811,6 +860,7 @@ impl Session {
             unshared_cookie: OutgoingCookie::InitialPending,
             unshared_metadata_changed: AtomicBool::new(false),
             shared: OnceLock::new(),
+            captured_write: std::sync::Mutex::new(None),
             owns_cookie: true,
             fresh: true,
         }
@@ -1170,7 +1220,8 @@ impl Session {
         }
         shared.id_chain.push(id);
         data.cookie = OutgoingCookie::Explicit(cookie_value);
-        shared.metadata_changed.store(true, Ordering::Release);
+        data.cookie_generation = data.cookie_generation.wrapping_add(1);
+        data.revision = data.revision.wrapping_add(1);
     }
 
     /// sets the cookie value that this session will use to serialize
@@ -1210,7 +1261,8 @@ impl Session {
         };
         if !unchanged {
             data.cookie = OutgoingCookie::Explicit(cookie_value);
-            shared.metadata_changed.store(true, Ordering::Release);
+            data.cookie_generation = data.cookie_generation.wrapping_add(1);
+            data.revision = data.revision.wrapping_add(1);
         }
     }
 
@@ -1251,14 +1303,14 @@ impl Session {
     /// ```
     pub fn set_expiry(&mut self, expiry: DateTime) {
         if let Some(shared) = self.shared.get() {
-            let _data = shared
+            let mut data = shared
                 .data
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
             let current = shared.expiry_chain.latest().copied().flatten();
             if current != Some(expiry) {
                 shared.expiry_chain.push(Some(expiry));
-                shared.metadata_changed.store(true, Ordering::Release);
+                data.revision = data.revision.wrapping_add(1);
             }
         } else if self.unshared_expiry != Some(expiry) {
             self.unshared_expiry = Some(expiry);
@@ -1384,9 +1436,6 @@ impl Session {
         let Some(shared) = self.shared.get() else {
             return self.unshared_metadata_changed.load(Ordering::Acquire);
         };
-        if shared.metadata_changed.load(Ordering::Acquire) {
-            return true;
-        }
         let data = shared
             .data
             .read()
@@ -1438,7 +1487,6 @@ impl Session {
                 .unwrap_or_else(|error| error.into_inner());
             data.persisted_revision = data.revision;
             data.uncertain_save = false;
-            shared.metadata_changed.store(false, Ordering::Release);
         }
         self.unshared_metadata_changed
             .store(false, Ordering::Release);
@@ -1488,6 +1536,11 @@ impl Session {
         if !self.owns_cookie {
             return None;
         }
+        let captured = self
+            .captured_write
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         match self.shared.take() {
             None => match std::mem::take(&mut self.unshared_cookie) {
                 OutgoingCookie::None => None,
@@ -1500,7 +1553,14 @@ impl Session {
                         .data
                         .write()
                         .unwrap_or_else(|error| error.into_inner());
-                    std::mem::take(&mut data.cookie)
+                    match captured {
+                        Some(c) if data.cookie_generation != c.cookie_generation => {
+                            // Preserve a newer regenerate()/set_cookie_value() cookie
+                            // as pending; only emit the cookie matching this confirmed write.
+                            c.cookie
+                        }
+                        _ => std::mem::take(&mut data.cookie),
+                    }
                 };
                 match cookie_state {
                     OutgoingCookie::None => None,
