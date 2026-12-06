@@ -13,10 +13,13 @@ async fn structured_session_error_variants_and_downcasting() -> saysion::Result 
     assert!(matches!(err, SessionError::Conflict(SessionConflict)));
     assert!(err.is::<SessionConflict>());
 
-    // PayloadTooLarge
+    // PayloadTooLarge across all cookie stores
     let mut huge = Session::new();
     huge.insert("big", "A".repeat(4_000))?;
-    let err = CookieStore::new().store_session(huge).await.unwrap_err();
+    let err = CookieStore::new()
+        .store_session(huge.clone())
+        .await
+        .unwrap_err();
     assert!(err.is_payload_too_large());
     assert!(matches!(
         err,
@@ -25,6 +28,34 @@ async fn structured_session_error_variants_and_downcasting() -> saysion::Result 
             ..
         }
     ));
+
+    #[cfg(feature = "signed-cookie")]
+    {
+        let signed = saysion::SignedCookieStore::new([42; 32])?;
+        let err = signed.store_session(huge.clone()).await.unwrap_err();
+        assert!(err.is_payload_too_large());
+        assert!(matches!(
+            err,
+            SessionError::PayloadTooLarge {
+                max_bytes: 3800,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "encrypted-cookie")]
+    {
+        let encrypted = saysion::EncryptedCookieStore::new([77; 32])?;
+        let err = encrypted.store_session(huge).await.unwrap_err();
+        assert!(err.is_payload_too_large());
+        assert!(matches!(
+            err,
+            SessionError::PayloadTooLarge {
+                max_bytes: 3800,
+                ..
+            }
+        ));
+    }
 
     // InvalidToken / Base64
     let err = MemoryStore::new()

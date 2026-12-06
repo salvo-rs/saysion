@@ -194,7 +194,16 @@ impl ClientSessionCodec for EncryptedCookieStore {
         let mut buffer = [0u8; MAX_BINARY_LEN];
         let (payload_len, revision) = {
             let (header_buf, payload_buf) = buffer.split_at_mut(HEADER_LEN);
-            let (payload, revision) = session.serialize_bounded(payload_buf)?;
+            let (payload, revision) = session.serialize_bounded(payload_buf).map_err(|error| {
+                if matches!(error, postcard::Error::SerializeBufferFull) {
+                    crate::SessionError::payload_too_large(
+                        MAX_VALUE_LEN,
+                        format!("encoded cookie session exceeds {MAX_VALUE_LEN} bytes"),
+                    )
+                } else {
+                    crate::SessionError::from(error)
+                }
+            })?;
             let len = payload.len();
             let (nonce_buf, tag_buf) = header_buf.split_at_mut(NONCE_LEN);
             rand::rng().fill_bytes(nonce_buf);

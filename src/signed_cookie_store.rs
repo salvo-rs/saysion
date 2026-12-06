@@ -161,7 +161,17 @@ impl ClientSessionCodec for SignedCookieStore {
         let mut buffer = [0; MAX_BINARY_LEN];
         let (payload_len, revision) = {
             let (tag_buffer, payload_buffer) = buffer.split_at_mut(TAG_LEN);
-            let (payload, revision) = session.serialize_bounded(payload_buffer)?;
+            let (payload, revision) =
+                session.serialize_bounded(payload_buffer).map_err(|error| {
+                    if matches!(error, postcard::Error::SerializeBufferFull) {
+                        crate::SessionError::payload_too_large(
+                            MAX_VALUE_LEN,
+                            format!("encoded cookie session exceeds {MAX_VALUE_LEN} bytes"),
+                        )
+                    } else {
+                        crate::SessionError::from(error)
+                    }
+                })?;
             let tag = Self::mac(&self.signing_key, self.context.as_deref(), payload)
                 .finalize()
                 .into_bytes();
