@@ -78,23 +78,11 @@ struct SessionDoc {
 }
 
 fn decode_session_doc(doc: &SessionDoc, cookie_value: &str) -> Result<Option<Session>> {
-    match &doc.touched {
-        None => serde_json::from_str::<Session>(&doc.session)?.validate_loaded(cookie_value),
-        Some(touched) => match touched.expiry {
-            Some(expiry) => {
-                let mut parsed = serde_json::from_str::<Session>(&doc.session)?;
-                parsed.set_expiry(expiry);
-                parsed.validate_loaded(cookie_value)
-            }
-            None => {
-                let mut value: serde_json::Value = serde_json::from_str(&doc.session)?;
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("expiry".to_owned(), serde_json::Value::Null);
-                }
-                serde_json::from_value::<Session>(value)?.validate_loaded(cookie_value)
-            }
-        },
+    let mut parsed = serde_json::from_str::<Session>(&doc.session)?;
+    if let Some(touched) = &doc.touched {
+        parsed.set_expiry_for_load(touched.expiry);
     }
+    parsed.validate_loaded(cookie_value)
 }
 
 impl MongoDbStore {
@@ -323,6 +311,7 @@ mod tests {
     fn decode_session_doc_applies_touched_expiry_without_clobbering_data() -> Result {
         let mut original = Session::new();
         original.insert("cart", vec!["item-a", "item-b"])?;
+        original.insert("big", u128::MAX)?;
         original.expire_in(std::time::Duration::from_secs(60));
         let json = serde_json::to_string(&original)?;
         let id = original.id().to_owned();
@@ -353,6 +342,7 @@ mod tests {
         };
         let loaded_permanent = decode_session_doc(&touched_none, &cookie)?.unwrap();
         assert_eq!(loaded_permanent.expiry(), None);
+        assert_eq!(loaded_permanent.get::<u128>("big"), Some(u128::MAX));
         assert_eq!(
             loaded_permanent.get::<Vec<String>>("cart"),
             Some(vec!["item-a".to_owned(), "item-b".to_owned()])

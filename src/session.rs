@@ -1569,6 +1569,23 @@ impl Session {
         }
     }
 
+    #[cfg(feature = "mongodb")]
+    pub(crate) fn set_expiry_for_load(&mut self, expiry: Option<DateTime>) {
+        if let Some(shared) = self.shared.get() {
+            let mut data = shared
+                .data
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            let current = shared.expiry_chain.latest().copied().flatten();
+            if current != expiry {
+                shared.expiry_chain.push(expiry);
+                data.revision = data.revision.wrapping_add(1);
+            }
+        } else {
+            self.unshared_expiry = expiry;
+        }
+    }
+
     /// assigns an expiry timestamp to this session
     ///
     /// # Example
