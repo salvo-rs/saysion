@@ -1,4 +1,5 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 #[cfg(feature = "signed-cookie")]
 use saysion::SignedCookieStore;
 use saysion::{CookieStore, MemoryStore, Session, SessionStore};

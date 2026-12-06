@@ -1,5 +1,6 @@
-use saysion::Session;
 use std::time::Duration;
+
+use saysion::Session;
 
 #[test]
 fn excessive_ttls_preserve_expiry_and_change_tracking() -> saysion::Result {

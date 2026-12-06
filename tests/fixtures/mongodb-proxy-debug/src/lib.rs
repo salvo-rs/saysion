@@ -1,9 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use mongodb::{
-        Client,
-        options::{ClientOptions, ServerAddress, Socks5Proxy},
-    };
+    use mongodb::Client;
+    use mongodb::options::{ClientOptions, ServerAddress, Socks5Proxy};
     use saysion::MongoDbStore;
 
     #[test]

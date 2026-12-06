@@ -1,7 +1,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -52,7 +53,14 @@ const MAX_BINARY_LEN: usize = (MAX_VALUE_LEN - PREFIX.len()) / 4 * 3;
 /// session.expire_in(std::time::Duration::from_secs(1800));
 /// session.insert("user_id", 42)?;
 /// let cookie = store.store_session(session).await?.unwrap();
-/// assert_eq!(store.load_session(cookie).await?.unwrap().get::<u64>("user_id"), Some(42));
+/// assert_eq!(
+///     store
+///         .load_session(cookie)
+///         .await?
+///         .unwrap()
+///         .get::<u64>("user_id"),
+///     Some(42)
+/// );
 /// # Ok(()) }
 /// ```
 #[derive(Clone)]

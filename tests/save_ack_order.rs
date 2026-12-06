@@ -1,5 +1,6 @@
-use saysion::{Result, Session, SessionConflict, SessionSave};
 use std::collections::HashMap;
+
+use saysion::{Result, Session, SessionConflict, SessionSave};
 
 fn write(records: &mut HashMap<String, String>, save: &SessionSave) -> Result {
     // Exclusive access models the backend write lock. Completion can happen

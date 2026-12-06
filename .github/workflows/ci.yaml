@@ -95,18 +95,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
-          components: clippy, rustfmt
+          components: clippy
       - name: Test release and installation-guide policy offline
         run: python3 -m unittest discover -s scripts -p 'test_release_*.py'
       - name: Compile an external consumer of the release API
         run: cargo check --manifest-path tests/fixtures/unreleased-consumer/Cargo.toml
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: cargo +nightly fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Check downstream MongoDB proxy fixture formatting
-        run: cargo fmt --manifest-path tests/fixtures/mongodb-proxy-debug/Cargo.toml -- --check
+        run: cargo +nightly fmt --manifest-path tests/fixtures/mongodb-proxy-debug/Cargo.toml -- --check
       - name: Test downstream MongoDB proxy Debug redaction without services
         run: cargo test --manifest-path tests/fixtures/mongodb-proxy-debug/Cargo.toml

@@ -1,5 +1,7 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
 use crate::{ClientSessionCodec, Result, Session, SessionError, SessionStore, StoreCapabilities};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
 const MAX_VALUE_LEN: usize = 3800;
 const MAX_BINARY_LEN: usize = MAX_VALUE_LEN / 4 * 3;
@@ -172,8 +174,9 @@ impl SessionStore for CookieStore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Duration;
+
+    use super::*;
 
     #[tokio::test]
     async fn creating_a_new_session_with_no_expiry() -> Result {

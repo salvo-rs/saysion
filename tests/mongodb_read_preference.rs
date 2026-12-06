@@ -1,14 +1,13 @@
 #![cfg(feature = "mongodb")]
 //! A real-driver replica-set protocol fixture; no MongoDB service is required.
 
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use mongodb::bson::{self, Document, doc};
 use saysion::{MongoDbStore, Session, SessionStore};
-use std::{
-    io,
-    sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;

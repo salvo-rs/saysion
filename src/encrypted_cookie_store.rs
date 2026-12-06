@@ -1,11 +1,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use chacha20poly1305::{
-    KeyInit, XChaCha20Poly1305, XNonce,
-    aead::{AeadInPlace, Tag},
-};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chacha20poly1305::aead::{AeadInPlace, Tag};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use rand::RngCore;
 
 use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities};
@@ -58,7 +57,10 @@ const MAX_BINARY_LEN: usize = (MAX_VALUE_LEN - PREFIX.len()) / 4 * 3;
 /// let cookie = store.store_session(session).await?.unwrap();
 /// assert!(!cookie.contains("confidential"));
 /// let loaded = store.load_session(cookie).await?.unwrap();
-/// assert_eq!(loaded.get::<String>("secret_token").as_deref(), Some("confidential"));
+/// assert_eq!(
+///     loaded.get::<String>("secret_token").as_deref(),
+///     Some("confidential")
+/// );
 /// # Ok(()) }
 /// ```
 #[derive(Clone)]
@@ -252,8 +254,9 @@ impl SessionStore for EncryptedCookieStore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Duration;
+
+    use super::*;
 
     const KEY: [u8; 32] = [77; 32];
 
@@ -352,7 +355,7 @@ mod tests {
         let err = store.store_session(destroyed).await.unwrap_err();
         assert!(err.downcast_ref::<crate::SessionConflict>().is_some());
 
-        //Oversized payload rejected before allocation.
+        // Oversized payload rejected before allocation.
         let mut huge = Session::new();
         huge.insert("big", "X".repeat(MAX_VALUE_LEN))?;
         assert!(store.store_session(huge).await.is_err());

@@ -8,7 +8,7 @@
 //! # Example
 //!
 //! ```
-//! use saysion::{Session, SessionStore, MemoryStore};
+//! use saysion::{MemoryStore, Session, SessionStore};
 //!
 //! # #[tokio::main]
 //! # async fn main() -> saysion::Result {
@@ -76,9 +76,15 @@ mod redis_store;
 mod sqlx_store;
 
 pub use cookie_store::CookieStore;
+#[cfg(feature = "encrypted-cookie")]
+pub use encrypted_cookie_store::EncryptedCookieStore;
 pub use error::SessionError;
 pub use expired_store::ExpiredSessionStore;
 pub use memory_store::MemoryStore;
+#[cfg(feature = "mongodb")]
+pub use mongodb_store::MongoDbStore;
+#[cfg(feature = "redis")]
+pub use redis_store::RedisStore;
 pub use session::Session;
 pub use session_lifecycle::{SessionDeleteGuard, SessionWriteGuard};
 pub use session_save::{SessionSave, SessionSnapshot};
@@ -87,18 +93,10 @@ pub use session_store::{
 };
 #[cfg(feature = "signed-cookie")]
 pub use signed_cookie_store::SignedCookieStore;
-
-#[cfg(feature = "encrypted-cookie")]
-pub use encrypted_cookie_store::EncryptedCookieStore;
-#[cfg(feature = "mongodb")]
-pub use mongodb_store::MongoDbStore;
-#[cfg(feature = "redis")]
-pub use redis_store::RedisStore;
 #[cfg(feature = "sqlx-mysql")]
 pub use sqlx_store::SqlxMySqlStore;
 #[cfg(feature = "sqlx-postgres")]
 pub use sqlx_store::SqlxPostgresStore;
 #[cfg(feature = "sqlx-sqlite")]
 pub use sqlx_store::SqlxSqliteStore;
-
 pub use time;

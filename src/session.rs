@@ -1,13 +1,10 @@
-use std::{
-    collections::HashMap,
-    convert::TryFrom,
-    sync::{
-        Arc, OnceLock, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::collections::HashMap;
+use std::convert::TryFrom;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use time::OffsetDateTime as DateTime;
@@ -353,7 +350,10 @@ pub(crate) struct PersistenceAttempt {
 /// assert_eq!(session.get::<usize>("key").unwrap(), 2);
 ///
 /// session.insert("key", 1)?;
-/// assert!(session.data_changed(), "reverting the data still counts as a change");
+/// assert!(
+///     session.data_changed(),
+///     "reverting the data still counts as a change"
+/// );
 ///
 /// session.reset_data_changed();
 /// assert!(!session.data_changed());
@@ -1262,12 +1262,23 @@ impl Session {
     /// #[derive(Serialize, Deserialize)]
     /// struct User {
     ///     name: String,
-    ///     legs: u8
+    ///     legs: u8,
     /// }
     /// # fn main() {
     /// let mut session = Session::new();
-    /// session.insert("user", User { name: "chashu".into(), legs: 4 }).expect("serializable");
-    /// assert_eq!(r#"{"name":"chashu","legs":4}"#, session.get_raw("user").unwrap());
+    /// session
+    ///     .insert(
+    ///         "user",
+    ///         User {
+    ///             name: "chashu".into(),
+    ///             legs: 4,
+    ///         },
+    ///     )
+    ///     .expect("serializable");
+    /// assert_eq!(
+    ///     r#"{"name":"chashu","legs":4}"#,
+    ///     session.get_raw("user").unwrap()
+    /// );
     /// # }
     /// ```
     pub fn insert(&mut self, key: &str, value: impl Serialize) -> Result<(), serde_json::Error> {

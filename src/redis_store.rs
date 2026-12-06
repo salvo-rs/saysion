@@ -428,8 +428,9 @@ impl SessionStore for RedisStore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Duration;
+
+    use super::*;
 
     #[test]
     fn redis_ttl_rounds_up_to_milliseconds() {
@@ -455,9 +456,8 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
         use tokio::task::JoinHandle;
 
-        use crate::{RedisStore, Session, SessionConflict, SessionStore};
-
         use super::{ROTATE_LUA, ROTATE_SHA1, TOUCH_LUA, TOUCH_SHA1};
+        use crate::{RedisStore, Session, SessionConflict, SessionStore};
 
         #[derive(Default)]
         struct MockState {

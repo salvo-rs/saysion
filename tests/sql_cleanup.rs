@@ -1,6 +1,7 @@
 #![cfg(feature = "sqlx-sqlite")]
 
-use saysion::{Session, SessionStore, SqlxSqliteStore, time::OffsetDateTime};
+use saysion::time::OffsetDateTime;
+use saysion::{Session, SessionStore, SqlxSqliteStore};
 use sqlx::AssertSqlSafe;
 
 #[tokio::test]

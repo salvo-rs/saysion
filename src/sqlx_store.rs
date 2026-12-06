@@ -380,9 +380,9 @@ macro_rules! impl_sqlx_session_store {
 
 #[cfg(feature = "sqlx-postgres")]
 mod pg {
-    use super::*;
     use sqlx::PgPool;
 
+    use super::*;
     use crate::Result;
 
     fn build_sql(table: String) -> Arc<PrebuiltSql> {
@@ -499,9 +499,9 @@ pub use pg::SqlxPostgresStore;
 #[cfg(feature = "sqlx-sqlite")]
 #[allow(missing_docs)]
 mod sqlite {
-    use super::*;
     use sqlx::SqlitePool;
 
+    use super::*;
     use crate::Result;
 
     fn index_target(table: &str) -> (String, &str) {
@@ -800,9 +800,9 @@ pub use sqlite::SqlxSqliteStore;
 #[cfg(feature = "sqlx-mysql")]
 #[allow(missing_docs)]
 mod mysql {
-    use super::*;
     use sqlx::{MySqlPool, Row, ValueRef};
 
+    use super::*;
     use crate::Result;
 
     const MYSQL_MIGRATE_LOCK: &str = "saysion_migrate_v1";
@@ -883,7 +883,7 @@ mod mysql {
                 .push((sequence, column, usable));
         }
         for columns in indexes.values_mut() {
-            columns.sort_by_key(|(sequence, _, _)| *sequence);
+            columns.sort_by_key(|(sequence, ..)| *sequence);
             if columns.len() == 2
                 && columns
                     .iter()

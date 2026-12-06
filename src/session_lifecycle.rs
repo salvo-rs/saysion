@@ -1,8 +1,10 @@
-use std::sync::{Arc, OnceLock, atomic::Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
 use async_lock::{Mutex, MutexGuardArc};
 
-use crate::{Result, SessionConflict, session::SessionShared};
+use crate::session::SessionShared;
+use crate::{Result, SessionConflict};
 
 #[derive(Default)]
 struct WriteState {

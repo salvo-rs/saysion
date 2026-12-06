@@ -1,10 +1,6 @@
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
-};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_lock::RwLock;
 
@@ -131,21 +127,19 @@ impl Default for ShardedState {
 /// Storing sessions only in memory brings the following problems:
 ///
 /// 1. All sessions must fit in available memory (important for high load services)
-/// 2. Expired records require periodic [MemoryStore::cleanup] or
-///    [MemoryStore::cleanup_batch] calls; expiry only prevents loading them.
-///    If sessions are not cleaned up properly it might result in OOM.
+/// 2. Expired records require periodic [MemoryStore::cleanup] or [MemoryStore::cleanup_batch]
+///    calls; expiry only prevents loading them. If sessions are not cleaned up properly it might
+///    result in OOM.
 /// 3. All sessions will be lost on shutdown
-/// 4. If the service is clustered particular session will be stored only on a single instance.
-///    This might be solved by using load balancers with sticky sessions.
-///    Unfortunately, this solution brings additional complexity especially if the connection is
-///    using secure transport since the load balancer has to perform SSL termination to understand
-///    where should it forward packets to
+/// 4. If the service is clustered particular session will be stored only on a single instance. This
+///    might be solved by using load balancers with sticky sessions. Unfortunately, this solution
+///    brings additional complexity especially if the connection is using secure transport since the
+///    load balancer has to perform SSL termination to understand where should it forward packets to
 ///
 /// Example crates providing alternative implementations:
 /// - [async-sqlx-session](https://crates.io/crates/async-sqlx-session) postgres & sqlite
 /// - [async-redis-session](https://crates.io/crates/async-redis-session)
 /// - [async-mongodb-session](https://crates.io/crates/async-mongodb-session)
-///
 #[derive(Default, Clone)]
 pub struct MemoryStore {
     inner: Arc<ShardedState>,
@@ -481,8 +475,9 @@ impl MemoryStore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Duration;
+
+    use super::*;
 
     async fn test_insert_raw_record(store: &MemoryStore, id: &str, session: Session) {
         let slot = &store.inner.shards[shard_index(id)];

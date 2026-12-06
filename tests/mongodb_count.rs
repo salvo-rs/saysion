@@ -1,9 +1,11 @@
 #![cfg(feature = "mongodb")]
 //! Verify the exact indexed-count command through the actual MongoDB driver.
 
+use std::io;
+use std::time::Duration;
+
 use mongodb::bson::{self, Document, doc};
 use saysion::MongoDbStore;
-use std::{io, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;

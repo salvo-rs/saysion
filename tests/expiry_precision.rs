@@ -1,6 +1,7 @@
 #![cfg(feature = "sqlx-sqlite")]
 
-use saysion::{Session, SessionStore, SqlxSqliteStore, time::OffsetDateTime};
+use saysion::time::OffsetDateTime;
+use saysion::{Session, SessionStore, SqlxSqliteStore};
 
 #[tokio::test]
 async fn sqlite_preserves_subsecond_expiry_with_legacy_seconds_schema() {

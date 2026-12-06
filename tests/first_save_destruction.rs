@@ -1,9 +1,7 @@
 #![cfg(feature = "sqlx-sqlite")]
 
-use std::{
-    future::{Future, poll_fn},
-    task::Poll,
-};
+use std::future::{Future, poll_fn};
+use std::task::Poll;
 
 use saysion::{Session, SessionConflict, SessionStore, SqlxSqliteStore};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
