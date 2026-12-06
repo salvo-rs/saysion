@@ -180,12 +180,9 @@ impl ClientSessionCodec for EncryptedCookieStore {
             &*ciphertext
         };
 
-        let Ok((session, rest)) = postcard::take_from_bytes::<Session>(plaintext) else {
+        let Ok(session) = Session::decode_postcard_slice(plaintext) else {
             return Ok(None);
         };
-        if !rest.is_empty() {
-            return Ok(None);
-        }
         Ok(session.validate())
     }
 

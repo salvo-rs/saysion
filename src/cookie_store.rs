@@ -67,31 +67,15 @@ impl CookieStore {
                         )
                     }
                 })?;
-            let (session, rest) =
-                postcard::take_from_bytes::<Session>(&decoded[..len]).map_err(|error| {
-                    SessionError::invalid_token(format!(
-                        "malformed cookie session payload: {error}"
-                    ))
-                })?;
-            if !rest.is_empty() {
-                return Err(SessionError::invalid_token(
-                    "trailing bytes in cookie session payload",
-                ));
-            }
+            let session = Session::decode_postcard_slice(&decoded[..len]).map_err(|error| {
+                SessionError::invalid_token(format!("malformed cookie session payload: {error}"))
+            })?;
             Ok(session.validate())
         } else {
             let serialized = BASE64_STANDARD.decode(cookie_value)?;
-            let (session, rest) =
-                postcard::take_from_bytes::<Session>(&serialized).map_err(|error| {
-                    SessionError::invalid_token(format!(
-                        "malformed cookie session payload: {error}"
-                    ))
-                })?;
-            if !rest.is_empty() {
-                return Err(SessionError::invalid_token(
-                    "trailing bytes in cookie session payload",
-                ));
-            }
+            let session = Session::decode_postcard_slice(&serialized).map_err(|error| {
+                SessionError::invalid_token(format!("malformed cookie session payload: {error}"))
+            })?;
             Ok(session.validate())
         }
     }

@@ -31,6 +31,7 @@ struct PrebuiltSql {
     update: String,
     touch: String,
     delete_one: String,
+    delete_by_principal: String,
     clear: String,
     count: String,
     cleanup: String,
@@ -49,6 +50,11 @@ fn expiry_index_name(table: &str) -> String {
     // Fixed-length, SQL-safe names also fit MySQL's identifier length limit.
     let hash = blake3::hash(table.as_bytes()).to_hex();
     format!("saysion_expiry_{}", &hash.as_str()[..16])
+}
+
+fn principal_index_name(table: &str) -> String {
+    let hash = blake3::hash(table.as_bytes()).to_hex();
+    format!("saysion_principal_{}", &hash.as_str()[..16])
 }
 
 fn now_unix() -> i64 {
@@ -129,7 +135,8 @@ macro_rules! impl_sqlx_session_store {
         name: $Store:ident,
         pool: $Pool:ty,
         max_json_bytes: $max_json_bytes:expr,
-        touch_mode: $touch_mode:ident
+        touch_mode: $touch_mode:ident,
+        revocation_mode: $revocation_mode:ident
     ) => {
         #[doc = $store_doc]
         #[derive(Clone)]
@@ -201,6 +208,22 @@ macro_rules! impl_sqlx_session_store {
                     .await?;
                 Ok(n)
             }
+
+            /// Delete all sessions bound to `principal`, returning the number of
+            /// rows removed.
+            ///
+            /// On PostgreSQL, this briefly blocks writes to the session table
+            /// so in-flight identity rotations cannot escape revocation.
+            /// Ordinary reads remain available.
+            pub async fn destroy_principal(&self, principal: &str) -> crate::Result<u64> {
+                impl_sqlx_session_store!(@revoke $revocation_mode, self, principal)
+            }
+        }
+
+        impl crate::PrincipalSessionStore for $Store {
+            async fn destroy_principal(&self, principal: &str) -> crate::Result<u64> {
+                <$Store>::destroy_principal(self, principal).await
+            }
         }
 
         impl crate::SessionStore for $Store {
@@ -235,6 +258,7 @@ macro_rules! impl_sqlx_session_store {
                 let origin = attempt.origin.clone();
                 let id = captured.id;
                 let json = captured.json;
+                let principal = captured.principal;
                 let revision = captured.revision;
                 let expires = expiry_unix(captured.expiry);
                 let write = session.begin_backend_write(&origin, true).await?;
@@ -251,6 +275,7 @@ macro_rules! impl_sqlx_session_store {
                         .bind(&id)
                         .bind(expires)
                         .bind(&json)
+                        .bind(principal.as_deref())
                         .execute(&mut *tx)
                         .await
                         .map_err(map_insert_error)?;
@@ -261,6 +286,7 @@ macro_rules! impl_sqlx_session_store {
                     let updated = sqlx::query(AssertSqlSafe(self.sql.update.as_str()))
                         .bind(expires)
                         .bind(&json)
+                        .bind(principal.as_deref())
                         .bind(&id)
                         .execute(&self.pool)
                         .await?;
@@ -272,6 +298,7 @@ macro_rules! impl_sqlx_session_store {
                         .bind(&id)
                         .bind(expires)
                         .bind(&json)
+                        .bind(principal.as_deref())
                         .execute(&self.pool)
                         .await
                         .map_err(map_insert_error)?;
@@ -335,6 +362,36 @@ macro_rules! impl_sqlx_session_store {
             }
         }
     };
+    (@revoke postgres, $self:ident, $principal:ident) => {{
+        let mut tx = $self.pool.begin().await?;
+        // A DELETE at READ COMMITTED can wait for a rotation's source row,
+        // then miss its replacement because the statement snapshot predates
+        // that transaction's commit. Wait for writers before taking DELETE's
+        // snapshot and exclude new writers until it commits. This lock also
+        // coordinates independent stores and aliases of the same relation.
+        // SHARE ROW EXCLUSIVE is self-exclusive, avoiding lock-upgrade
+        // deadlocks between simultaneous revocations. It permits normal reads.
+        sqlx::query(AssertSqlSafe(format!(
+            "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
+            $self.sql.table
+        )))
+        .execute(&mut *tx)
+        .await?;
+        let removed = sqlx::query(AssertSqlSafe($self.sql.delete_by_principal.as_str()))
+            .bind($principal)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(removed)
+    }};
+    (@revoke direct, $self:ident, $principal:ident) => {
+        Ok(sqlx::query(AssertSqlSafe($self.sql.delete_by_principal.as_str()))
+            .bind($principal)
+            .execute(&$self.pool)
+            .await?
+            .rows_affected())
+    };
     (
         @exec_touch indexed,
         $self:ident,
@@ -389,8 +446,11 @@ mod pg {
         let load = format!(
             "SELECT session FROM {table} WHERE id = $1 AND (expires IS NULL OR expires >= $2)"
         );
-        let insert = format!("INSERT INTO {table} (id, expires, session) VALUES ($1, $2, $3)");
-        let update = format!("UPDATE {table} SET expires = $1, session = $2 WHERE id = $3");
+        let insert = format!(
+            "INSERT INTO {table} (id, expires, session, principal) VALUES ($1, $2, $3, $4)"
+        );
+        let update =
+            format!("UPDATE {table} SET expires = $1, session = $2, principal = $3 WHERE id = $4");
         let touch = format!(
             "UPDATE {table} SET expires = $1, session = CASE \
              WHEN starts_with(session, $2) AND strpos(substr(session, char_length($2) + 1), ',\"data\":') > 0 \
@@ -399,6 +459,7 @@ mod pg {
              END WHERE id = $5"
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = $1");
+        let delete_by_principal = format!("DELETE FROM {table} WHERE principal = $1");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
         let cleanup = format!(
@@ -413,6 +474,7 @@ mod pg {
             update,
             touch,
             delete_one,
+            delete_by_principal,
             clear,
             count,
             cleanup,
@@ -424,7 +486,8 @@ mod pg {
         name: SqlxPostgresStore,
         pool: PgPool,
         max_json_bytes: Option::<usize>::None,
-        touch_mode: indexed
+        touch_mode: indexed,
+        revocation_mode: postgres
     );
 
     impl SqlxPostgresStore {
@@ -447,10 +510,24 @@ mod pg {
                 "CREATE TABLE IF NOT EXISTS {table} (\
                     id TEXT PRIMARY KEY NOT NULL, \
                     expires BIGINT NULL, \
-                    session TEXT NOT NULL\
+                    session TEXT NOT NULL, \
+                    principal TEXT NULL\
                 )"
             );
             sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut *transaction)
+                .await?;
+            let add_principal =
+                format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS principal TEXT NULL");
+            sqlx::query(AssertSqlSafe(add_principal))
+                .execute(&mut *transaction)
+                .await?;
+            let principal_idx = format!(
+                "CREATE INDEX IF NOT EXISTS {} ON {} (principal) WHERE principal IS NOT NULL",
+                principal_index_name(table),
+                table
+            );
+            sqlx::query(AssertSqlSafe(principal_idx))
                 .execute(&mut *transaction)
                 .await?;
             // A B-tree can supply the cleanup order in either scan direction.
@@ -625,6 +702,85 @@ mod sqlite {
             && tokens.next().is_none()
     }
 
+    async fn resolve_table(
+        connection: &mut sqlx::SqliteConnection,
+        table: &str,
+    ) -> Result<Option<(String, String)>> {
+        let (index, table) = index_target(table);
+        let requested_schema = index
+            .rsplit_once('.')
+            .map(|(schema, _)| unquote_identifier(schema));
+        let requested_table = unquote_identifier(table.trim());
+        let mut databases: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+            .fetch_all(&mut *connection)
+            .await?;
+        databases.sort_by_key(
+            |(sequence, name, _)| {
+                if name == "temp" { -1 } else { *sequence }
+            },
+        );
+        for (_, schema, _) in databases {
+            if requested_schema
+                .as_deref()
+                .is_some_and(|requested| !schema.eq_ignore_ascii_case(requested))
+            {
+                continue;
+            }
+            let schema_sql = format!("\"{}\"", schema.replace('"', "\"\""));
+            let relation: Option<(String,)> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT name FROM {schema_sql}.sqlite_master \
+                 WHERE type = 'table' AND name = ? COLLATE NOCASE"
+            )))
+            .bind(&requested_table)
+            .fetch_optional(&mut *connection)
+            .await?;
+            if let Some((name,)) = relation {
+                return Ok(Some((schema, name)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn has_principal_column_and_index(
+        connection: &mut sqlx::SqliteConnection,
+        table: &str,
+    ) -> Result<(bool, bool)> {
+        let Some((schema, name)) = resolve_table(connection, table).await? else {
+            return Ok((false, false));
+        };
+        let cols: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info(?, ?)")
+            .bind(&name)
+            .bind(&schema)
+            .fetch_all(&mut *connection)
+            .await?;
+        let has_col = cols.iter().any(|(c,)| c.eq_ignore_ascii_case("principal"));
+        let indexes: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_index_list(?, ?)")
+            .bind(&name)
+            .bind(&schema)
+            .fetch_all(&mut *connection)
+            .await?;
+        let mut has_idx = false;
+        for (idx_name,) in indexes {
+            let columns: Vec<(Option<String>,)> = sqlx::query_as(
+                "SELECT name FROM pragma_index_xinfo(?, ?) WHERE key = 1 ORDER BY seqno",
+            )
+            .bind(&idx_name)
+            .bind(&schema)
+            .fetch_all(&mut *connection)
+            .await?;
+            if columns.len() == 1
+                && columns[0]
+                    .0
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("principal"))
+            {
+                has_idx = true;
+                break;
+            }
+        }
+        Ok((has_col, has_idx))
+    }
+
     async fn has_expiry_index(
         connection: &mut sqlx::SqliteConnection,
         table: &str,
@@ -710,8 +866,10 @@ mod sqlite {
         let load = format!(
             "SELECT session FROM {table} WHERE id = ? AND (expires IS NULL OR expires >= ?)"
         );
-        let insert = format!("INSERT INTO {table} (id, expires, session) VALUES (?, ?, ?)");
-        let update = format!("UPDATE {table} SET expires = ?, session = ? WHERE id = ?");
+        let insert =
+            format!("INSERT INTO {table} (id, expires, session, principal) VALUES (?, ?, ?, ?)");
+        let update =
+            format!("UPDATE {table} SET expires = ?, session = ?, principal = ? WHERE id = ?");
         let touch = format!(
             "UPDATE {table} SET expires = ?1, session = CASE \
              WHEN substr(session, 1, length(?2)) = ?2 AND instr(substr(session, length(?2) + 1), ',\"data\":') > 0 \
@@ -720,6 +878,7 @@ mod sqlite {
              END WHERE id = ?5"
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
+        let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
         let cleanup = format!(
@@ -734,6 +893,7 @@ mod sqlite {
             update,
             touch,
             delete_one,
+            delete_by_principal,
             clear,
             count,
             cleanup,
@@ -745,7 +905,8 @@ mod sqlite {
         name: SqlxSqliteStore,
         pool: SqlitePool,
         max_json_bytes: Option::<usize>::None,
-        touch_mode: indexed
+        touch_mode: indexed,
+        revocation_mode: direct
     );
 
     impl SqlxSqliteStore {
@@ -775,10 +936,32 @@ mod sqlite {
                 "CREATE TABLE IF NOT EXISTS {table_name} (\
                     id TEXT PRIMARY KEY NOT NULL, \
                     expires INTEGER NULL, \
-                    session TEXT NOT NULL\
+                    session TEXT NOT NULL, \
+                    principal TEXT NULL\
                 )"
             );
             sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
+            let (has_principal_col, has_principal_idx) =
+                has_principal_column_and_index(&mut tx, table_name).await?;
+            if !has_principal_col {
+                sqlx::query(AssertSqlSafe(format!(
+                    "ALTER TABLE {table_name} ADD COLUMN principal TEXT NULL"
+                )))
+                .execute(&mut *tx)
+                .await?;
+            }
+            if !has_principal_idx {
+                let (expiry_idx, target_table) = index_target(table_name);
+                let principal_idx = match expiry_idx.rsplit_once('.') {
+                    Some((schema, _)) => format!("{schema}.{}", principal_index_name(table_name)),
+                    None => principal_index_name(table_name),
+                };
+                sqlx::query(AssertSqlSafe(format!(
+                    "CREATE INDEX IF NOT EXISTS {principal_idx} ON {target_table} (principal) WHERE principal IS NOT NULL"
+                )))
+                .execute(&mut *tx)
+                .await?;
+            }
             if !has_expiry_index(&mut tx, table_name).await? {
                 let (index, table) = index_target(table_name);
                 let sql = format!(
@@ -976,8 +1159,10 @@ mod mysql {
         let load = format!(
             "SELECT session FROM {table} WHERE id = ? AND (expires IS NULL OR expires >= ?)"
         );
-        let insert = format!("INSERT INTO {table} (id, expires, session) VALUES (?, ?, ?)");
-        let update = format!("UPDATE {table} SET expires = ?, session = ? WHERE id = ?");
+        let insert =
+            format!("INSERT INTO {table} (id, expires, session, principal) VALUES (?, ?, ?, ?)");
+        let update =
+            format!("UPDATE {table} SET expires = ?, session = ?, principal = ? WHERE id = ?");
         let touch = format!(
             "UPDATE {table} SET expires = ?, session = CASE \
              WHEN LEFT(session, CHAR_LENGTH(?)) = ? AND LOCATE(',\"data\":', session, CHAR_LENGTH(?) + 1) > 0 \
@@ -986,6 +1171,7 @@ mod mysql {
              END WHERE id = ?"
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
+        let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
         let cleanup = format!(
@@ -999,6 +1185,7 @@ mod mysql {
             update,
             touch,
             delete_one,
+            delete_by_principal,
             clear,
             count,
             cleanup,
@@ -1010,7 +1197,8 @@ mod mysql {
         name: SqlxMySqlStore,
         pool: MySqlPool,
         max_json_bytes: Some(MAX_SESSION_JSON_BYTES),
-        touch_mode: positional_mysql
+        touch_mode: positional_mysql,
+        revocation_mode: direct
     );
 
     impl SqlxMySqlStore {
@@ -1035,7 +1223,8 @@ mod mysql {
                 "CREATE TABLE IF NOT EXISTS {table} (\
                     id VARCHAR(128) PRIMARY KEY NOT NULL, \
                     expires BIGINT NULL, \
-                    session TEXT CHARACTER SET utf8mb4 NOT NULL\
+                    session TEXT CHARACTER SET utf8mb4 NOT NULL, \
+                    principal VARBINARY(1020) NULL\
                 ) ENGINE=InnoDB"
             );
             sqlx::query(AssertSqlSafe(sql))
@@ -1083,6 +1272,35 @@ mod mysql {
                 return Err(crate::SessionError::invalid_input(
                     "MySQL session column must use utf8mb4; migrate the existing column explicitly before using this store",
                 ));
+            }
+            let principal_col = sqlx::query(AssertSqlSafe(format!(
+                "SHOW COLUMNS FROM {table} LIKE 'principal'"
+            )))
+            .fetch_optional(guard.conn_mut())
+            .await?;
+            if principal_col.is_none() {
+                sqlx::query(AssertSqlSafe(format!(
+                    "ALTER TABLE {table} ADD COLUMN principal VARBINARY(1020) NULL"
+                )))
+                .execute(guard.conn_mut())
+                .await?;
+            }
+            let principal_idx_sql = format!(
+                "CREATE INDEX {} ON {} (principal)",
+                principal_index_name(table),
+                table
+            );
+            if let Err(error) = sqlx::query(AssertSqlSafe(principal_idx_sql))
+                .execute(guard.conn_mut())
+                .await
+            {
+                let duplicate = error
+                    .as_database_error()
+                    .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+                    .is_some_and(|error| error.number() == 1061);
+                if !duplicate {
+                    return Err(error.into());
+                }
             }
             if !has_expiry_index(guard.conn_mut(), table).await? {
                 let sql = format!(

@@ -13,6 +13,7 @@ use crate::{Result, Session, SessionConflict};
 pub struct SessionSnapshot {
     id: String,
     expiry: Option<time::OffsetDateTime>,
+    principal: Option<String>,
     data: Arc<HashMap<String, RawJson>>,
 }
 
@@ -21,7 +22,13 @@ impl serde::Serialize for SessionSnapshot {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        crate::session::serialize_wire_session(&self.id, self.expiry, &self.data, serializer)
+        crate::session::serialize_wire_session(
+            &self.id,
+            self.expiry,
+            &self.data,
+            self.principal.as_deref(),
+            serializer,
+        )
     }
 }
 
@@ -37,9 +44,15 @@ impl SessionSnapshot {
     pub(crate) fn new(
         id: String,
         expiry: Option<time::OffsetDateTime>,
+        principal: Option<String>,
         data: Arc<HashMap<String, RawJson>>,
     ) -> Self {
-        Self { id, expiry, data }
+        Self {
+            id,
+            expiry,
+            principal,
+            data,
+        }
     }
 
     /// The target ID to use for this snapshot's backend record.
@@ -50,6 +63,11 @@ impl SessionSnapshot {
     /// The captured expiry to store alongside the serialized data.
     pub fn expiry(&self) -> Option<&time::OffsetDateTime> {
         self.expiry.as_ref()
+    }
+
+    /// The captured principal identifier bound to this session, if any.
+    pub fn principal(&self) -> Option<&str> {
+        self.principal.as_deref()
     }
 
     /// Read a captured raw JSON value without acquiring a session lock.

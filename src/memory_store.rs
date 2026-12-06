@@ -1,10 +1,10 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_lock::RwLock;
 
-use crate::{Result, Session, SessionStore};
+use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const SHARD_COUNT: usize = 64;
 const CLEANUP_BATCH_SIZE: usize = 256;
@@ -24,6 +24,7 @@ fn shard_index(id: &str) -> usize {
 struct MemoryShard {
     records: HashMap<Arc<str>, Session>,
     expiries: BTreeSet<(time::OffsetDateTime, Arc<str>)>,
+    principals: HashMap<Arc<str>, HashSet<Arc<str>>>,
 }
 
 impl MemoryShard {
@@ -39,6 +40,12 @@ impl MemoryShard {
         if let Some(expiry) = session.expiry() {
             self.expiries.insert((*expiry, key.clone()));
         }
+        if let Some(principal) = session.principal() {
+            self.principals
+                .entry(Arc::from(principal))
+                .or_default()
+                .insert(key.clone());
+        }
         self.records.insert(key, session);
         previous
     }
@@ -46,9 +53,33 @@ impl MemoryShard {
     fn remove(&mut self, id: &str) -> Option<Session> {
         let (key, previous) = self.records.remove_entry(id)?;
         if let Some(expiry) = previous.expiry() {
-            self.expiries.remove(&(*expiry, key));
+            self.expiries.remove(&(*expiry, key.clone()));
+        }
+        if let Some(principal) = previous.principal()
+            && let Some(ids) = self.principals.get_mut(principal.as_str())
+        {
+            ids.remove(&key);
+            if ids.is_empty() {
+                self.principals.remove(principal.as_str());
+            }
         }
         Some(previous)
+    }
+
+    fn destroy_principal(&mut self, principal: &str) -> u64 {
+        let Some(ids) = self.principals.remove(principal) else {
+            return 0;
+        };
+        let mut removed = 0_u64;
+        for id in ids {
+            if let Some((key, previous)) = self.records.remove_entry(id.as_ref()) {
+                if let Some(expiry) = previous.expiry() {
+                    self.expiries.remove(&(*expiry, key));
+                }
+                removed += 1;
+            }
+        }
+        removed
     }
 
     fn expired_candidates(
@@ -300,6 +331,7 @@ impl SessionStore for MemoryStore {
                 displaced.push((
                     std::mem::take(&mut guard.records),
                     std::mem::take(&mut guard.expiries),
+                    std::mem::take(&mut guard.principals),
                 ));
                 slot.earliest_expiry_sec.store(i64::MAX, Ordering::Release);
             }
@@ -470,6 +502,32 @@ impl MemoryStore {
                 .count();
         }
         active
+    }
+
+    /// Remove all sessions bound to `principal`, returning the number removed.
+    pub async fn destroy_principal(&self, principal: &str) -> Result<u64> {
+        // Lock all shards in ascending index order (matching cross-shard
+        // rotations in `store_session`) so a concurrent rotation cannot move a
+        // session from an unvisited shard into an already-visited shard.
+        let mut guards = Vec::with_capacity(self.inner.shards.len());
+        for slot in &self.inner.shards {
+            guards.push(slot.lock.write().await);
+        }
+        let mut removed = 0_u64;
+        for (slot, shard) in self.inner.shards.iter().zip(guards.iter_mut()) {
+            let count = shard.destroy_principal(principal);
+            if count > 0 {
+                slot.sync_earliest(shard);
+                removed += count;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+impl PrincipalSessionStore for MemoryStore {
+    async fn destroy_principal(&self, principal: &str) -> Result<u64> {
+        MemoryStore::destroy_principal(self, principal).await
     }
 }
 

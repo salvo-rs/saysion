@@ -5,12 +5,13 @@
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{AsyncCommands, Client};
 
-use crate::{Result, Session, SessionStore};
+use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_PREFIX: &str = "saysion/";
 const SCAN_BATCH_SIZE: usize = 256;
 const ROTATE_LUA: &str = "\
-if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
+local old_raw = redis.call('GET', KEYS[1])
+if not old_raw or redis.call('EXISTS', KEYS[2]) == 1 then
     return 0
 end
 local ttl = tonumber(ARGV[2])
@@ -20,16 +21,44 @@ elseif ttl == 0 then
     redis.call('SET', KEYS[2], ARGV[1])
 end
 redis.call('DEL', KEYS[1])
+local ok, parsed = pcall(cjson.decode, old_raw)
+if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
+    redis.call('ZREM', ARGV[8] .. parsed.principal, ARGV[3])
+end
+if ttl >= 0 and KEYS[3] ~= '' and ARGV[4] ~= '' then
+    local score = tonumber(ARGV[5])
+    local now_ms = tonumber(ARGV[6])
+    local perm_score = tonumber(ARGV[7])
+    redis.call('ZADD', KEYS[3], score, ARGV[4])
+    redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now_ms)
+    local top = redis.call('ZRANGE', KEYS[3], -1, -1, 'WITHSCORES')
+    if #top == 2 then
+        local max_score = tonumber(top[2])
+        if max_score >= perm_score then
+            redis.call('PERSIST', KEYS[3])
+        else
+            redis.call('PEXPIREAT', KEYS[3], max_score)
+        end
+    end
+end
 return 1";
-const ROTATE_SHA1: &str = "94ebbed109a5abab6b98de9551d24221f3c4b67a";
+const ROTATE_SHA1: &str = "f77d0d754ccfb9a6897fc39dfa5781e168661c92";
 const TOUCH_LUA: &str = "\
 local raw = redis.call('GET', KEYS[1])
 if not raw then
     return 0
 end
+local ok, parsed = pcall(cjson.decode, raw)
+local pkey = ''
+if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
+    pkey = ARGV[8] .. parsed.principal
+end
 local ttl = tonumber(ARGV[3])
 if ttl < 0 then
     redis.call('DEL', KEYS[1])
+    if pkey ~= '' and ARGV[4] ~= '' then
+        redis.call('ZREM', pkey, ARGV[4])
+    end
     return 1
 end
 local prefix = ARGV[1]
@@ -46,15 +75,36 @@ if ttl > 0 then
 else
     redis.call('SET', KEYS[1], updated)
 end
+if pkey ~= '' and ARGV[4] ~= '' then
+    local score = tonumber(ARGV[5])
+    local now_ms = tonumber(ARGV[6])
+    local perm_score = tonumber(ARGV[7])
+    redis.call('ZADD', pkey, score, ARGV[4])
+    redis.call('ZREMRANGEBYSCORE', pkey, '-inf', now_ms)
+    local top = redis.call('ZRANGE', pkey, -1, -1, 'WITHSCORES')
+    if #top == 2 then
+        local max_score = tonumber(top[2])
+        if max_score >= perm_score then
+            redis.call('PERSIST', pkey)
+        else
+            redis.call('PEXPIREAT', pkey, max_score)
+        end
+    end
+end
 return 1";
-const TOUCH_SHA1: &str = "678d2cbc81eb0b0debed1cb7bdca34556df93100";
+const TOUCH_SHA1: &str = "84457e66c5b1e78ca6721cda1d6677fbc065ce0f";
 
+#[allow(clippy::too_many_arguments)]
 async fn eval_touch(
     conn: &mut ConnectionManager,
     key: &str,
     expected_prefix: &str,
     new_prefix: &str,
     ttl_ms: i64,
+    id: &str,
+    score: i64,
+    now_ms: i64,
+    principal_prefix: &str,
 ) -> std::result::Result<i64, redis::RedisError> {
     let result = redis::cmd("EVALSHA")
         .arg(TOUCH_SHA1)
@@ -63,6 +113,11 @@ async fn eval_touch(
         .arg(expected_prefix)
         .arg(new_prefix)
         .arg(ttl_ms)
+        .arg(id)
+        .arg(score)
+        .arg(now_ms)
+        .arg(PERMANENT_PRINCIPAL_SCORE)
+        .arg(principal_prefix)
         .query_async(conn)
         .await;
     match result {
@@ -74,6 +129,11 @@ async fn eval_touch(
                 .arg(expected_prefix)
                 .arg(new_prefix)
                 .arg(ttl_ms)
+                .arg(id)
+                .arg(score)
+                .arg(now_ms)
+                .arg(PERMANENT_PRINCIPAL_SCORE)
+                .arg(principal_prefix)
                 .query_async(conn)
                 .await
         }
@@ -81,36 +141,267 @@ async fn eval_touch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn eval_rotate(
     conn: &mut ConnectionManager,
     old_key: &str,
     new_key: &str,
+    new_pkey: &str,
     json: &str,
     ttl_ms: i64,
+    old_id: &str,
+    new_id: &str,
+    score: i64,
+    now_ms: i64,
+    principal_prefix: &str,
 ) -> std::result::Result<i64, redis::RedisError> {
     let result = redis::cmd("EVALSHA")
         .arg(ROTATE_SHA1)
-        .arg(2)
+        .arg(3)
         .arg(old_key)
         .arg(new_key)
+        .arg(new_pkey)
         .arg(json)
         .arg(ttl_ms)
+        .arg(old_id)
+        .arg(new_id)
+        .arg(score)
+        .arg(now_ms)
+        .arg(PERMANENT_PRINCIPAL_SCORE)
+        .arg(principal_prefix)
         .query_async(conn)
         .await;
     match result {
         Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
             redis::cmd("EVAL")
                 .arg(ROTATE_LUA)
-                .arg(2)
+                .arg(3)
                 .arg(old_key)
                 .arg(new_key)
+                .arg(new_pkey)
                 .arg(json)
                 .arg(ttl_ms)
+                .arg(old_id)
+                .arg(new_id)
+                .arg(score)
+                .arg(now_ms)
+                .arg(PERMANENT_PRINCIPAL_SCORE)
+                .arg(principal_prefix)
                 .query_async(conn)
                 .await
         }
         other => other,
     }
+}
+
+// Maximum exact integer representable in IEEE-754 f64 (Redis ZSET score).
+const PERMANENT_PRINCIPAL_SCORE: i64 = 9_007_199_254_740_991;
+
+// Atomically store/update/delete a non-rotating session key while deriving any
+// previous principal binding directly from the stored Redis record so stale
+// concurrent snapshots never leave orphaned ZSET entries.
+const STORE_LUA: &str = "\
+local ttl = tonumber(ARGV[2])
+local old_raw = nil
+if ARGV[3] == 'XX' then
+    old_raw = redis.call('GET', KEYS[1])
+    if not old_raw then
+        return 0
+    end
+elseif redis.call('EXISTS', KEYS[1]) == 1 then
+    return 0
+end
+local old_pkey = ''
+if old_raw then
+    local ok, parsed = pcall(cjson.decode, old_raw)
+    if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
+        old_pkey = ARGV[8] .. parsed.principal
+    end
+end
+if ttl < 0 then
+    if ARGV[3] == 'XX' then
+        redis.call('DEL', KEYS[1])
+        if old_pkey ~= '' and ARGV[4] ~= '' then
+            redis.call('ZREM', old_pkey, ARGV[4])
+        end
+    end
+    return 1
+end
+if ttl > 0 then
+    redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl)
+else
+    redis.call('SET', KEYS[1], ARGV[1])
+end
+if old_pkey ~= '' and old_pkey ~= KEYS[2] and ARGV[4] ~= '' then
+    redis.call('ZREM', old_pkey, ARGV[4])
+end
+if KEYS[2] ~= '' and ARGV[4] ~= '' then
+    local score = tonumber(ARGV[5])
+    local now_ms = tonumber(ARGV[6])
+    local perm_score = tonumber(ARGV[7])
+    redis.call('ZADD', KEYS[2], score, ARGV[4])
+    redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now_ms)
+    local top = redis.call('ZRANGE', KEYS[2], -1, -1, 'WITHSCORES')
+    if #top == 2 then
+        local max_score = tonumber(top[2])
+        if max_score >= perm_score then
+            redis.call('PERSIST', KEYS[2])
+        else
+            redis.call('PEXPIREAT', KEYS[2], max_score)
+        end
+    end
+end
+return 1";
+const STORE_SHA1: &str = "cc1c625727af8a73b3e3fd4863ce27624ff291f0";
+
+// Atomically delete a session key and remove its ID from whatever principal
+// ZSET is recorded inside the stored session JSON.
+const DESTROY_LUA: &str = "\
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return 0
+end
+redis.call('DEL', KEYS[1])
+local ok, parsed = pcall(cjson.decode, raw)
+if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
+    redis.call('ZREM', ARGV[2] .. parsed.principal, ARGV[1])
+end
+return 1";
+const DESTROY_SHA1: &str = "d6ed88e677285b37e3082dfa2f6046b605f745e4";
+
+// Atomically prune expired members, pop up to ARGV[2] live IDs from the
+// principal ZSET, and UNLINK their session keys without removing concurrent
+// additions made after this batch.
+const PRINCIPAL_DESTROY_LUA: &str = "\
+local pkey = KEYS[1]\n\
+local prefix = ARGV[1]\n\
+local batch = tonumber(ARGV[2])\n\
+local now_ms = tonumber(ARGV[3])\n\
+redis.call('ZREMRANGEBYSCORE', pkey, '-inf', now_ms)\n\
+local members = redis.call('ZRANGE', pkey, 0, batch - 1)\n\
+if #members == 0 then\n\
+    return {0, 0}\n\
+end\n\
+redis.call('ZREM', pkey, unpack(members))\n\
+local keys = {}\n\
+for i = 1, #members do\n\
+    keys[i] = prefix .. members[i]\n\
+end\n\
+local removed = redis.call('UNLINK', unpack(keys))\n\
+return {removed, #members}\n";
+
+fn now_unix_millis() -> i64 {
+    let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    i64::try_from(nanos / 1_000_000).unwrap_or(0)
+}
+
+fn principal_score(expiry: Option<time::OffsetDateTime>) -> i64 {
+    match expiry {
+        Some(ts) => {
+            let millis = ts.unix_timestamp_nanos().div_euclid(1_000_000);
+            i64::try_from(millis)
+                .unwrap_or(PERMANENT_PRINCIPAL_SCORE - 1)
+                .min(PERMANENT_PRINCIPAL_SCORE - 1)
+        }
+        None => PERMANENT_PRINCIPAL_SCORE,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn eval_store(
+    conn: &mut ConnectionManager,
+    key: &str,
+    new_pkey: &str,
+    json: &str,
+    ttl_ms: i64,
+    mode: &str,
+    id: &str,
+    score: i64,
+    now_ms: i64,
+    principal_prefix: &str,
+) -> std::result::Result<i64, redis::RedisError> {
+    let result = redis::cmd("EVALSHA")
+        .arg(STORE_SHA1)
+        .arg(2)
+        .arg(key)
+        .arg(new_pkey)
+        .arg(json)
+        .arg(ttl_ms)
+        .arg(mode)
+        .arg(id)
+        .arg(score)
+        .arg(now_ms)
+        .arg(PERMANENT_PRINCIPAL_SCORE)
+        .arg(principal_prefix)
+        .query_async(conn)
+        .await;
+    match result {
+        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+            redis::cmd("EVAL")
+                .arg(STORE_LUA)
+                .arg(2)
+                .arg(key)
+                .arg(new_pkey)
+                .arg(json)
+                .arg(ttl_ms)
+                .arg(mode)
+                .arg(id)
+                .arg(score)
+                .arg(now_ms)
+                .arg(PERMANENT_PRINCIPAL_SCORE)
+                .arg(principal_prefix)
+                .query_async(conn)
+                .await
+        }
+        other => other,
+    }
+}
+
+async fn eval_destroy(
+    conn: &mut ConnectionManager,
+    key: &str,
+    id: &str,
+    principal_prefix: &str,
+) -> std::result::Result<i64, redis::RedisError> {
+    let result = redis::cmd("EVALSHA")
+        .arg(DESTROY_SHA1)
+        .arg(1)
+        .arg(key)
+        .arg(id)
+        .arg(principal_prefix)
+        .query_async(conn)
+        .await;
+    match result {
+        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+            redis::cmd("EVAL")
+                .arg(DESTROY_LUA)
+                .arg(1)
+                .arg(key)
+                .arg(id)
+                .arg(principal_prefix)
+                .query_async(conn)
+                .await
+        }
+        other => other,
+    }
+}
+
+async fn eval_principal_destroy_batch(
+    conn: &mut ConnectionManager,
+    pkey: &str,
+    prefix: &str,
+    batch: usize,
+    now_ms: i64,
+) -> std::result::Result<(u64, usize), redis::RedisError> {
+    redis::cmd("EVAL")
+        .arg(PRINCIPAL_DESTROY_LUA)
+        .arg(1)
+        .arg(pkey)
+        .arg(prefix)
+        .arg(batch)
+        .arg(now_ms)
+        .query_async(conn)
+        .await
 }
 
 fn prefix_pattern(prefix: &str) -> String {
@@ -189,6 +480,41 @@ impl RedisStore {
         format!("{}{}", self.prefix, id)
     }
 
+    fn principal_prefix(&self) -> String {
+        format!("{}principal:", self.prefix)
+    }
+
+    fn principal_key(&self, principal: &str) -> String {
+        format!("{}principal:{}", self.prefix, principal)
+    }
+
+    /// Destroy all sessions currently indexed under `principal`, returning the
+    /// number of live session keys removed.
+    ///
+    /// Executes in atomic batched Lua steps (`ZREMRANGEBYSCORE` + `ZRANGE` +
+    /// `ZREM` + `UNLINK`) so expired entries are reclaimed and concurrent
+    /// sessions added for the same principal are preserved.
+    pub async fn destroy_principal(&self, principal: &str) -> Result<u64> {
+        let mut conn = self.conn.clone();
+        let pkey = self.principal_key(principal);
+        let now_ms = now_unix_millis();
+        let mut removed = 0_u64;
+        loop {
+            let (batch_removed, popped) = eval_principal_destroy_batch(
+                &mut conn,
+                &pkey,
+                &self.prefix,
+                SCAN_BATCH_SIZE,
+                now_ms,
+            )
+            .await?;
+            removed += batch_removed;
+            if popped < SCAN_BATCH_SIZE {
+                return Ok(removed);
+            }
+        }
+    }
+
     /// Count sessions using incremental `SCAN` calls.
     ///
     /// The prefix is matched literally, including Redis glob characters.
@@ -210,9 +536,13 @@ impl RedisStore {
                 .arg(SCAN_BATCH_SIZE)
                 .query_async(&mut conn)
                 .await?;
+            let principal_prefix = self.principal_prefix();
             total += keys
                 .iter()
-                .filter(|key| key.starts_with(self.prefix.as_bytes()))
+                .filter(|key| {
+                    key.starts_with(self.prefix.as_bytes())
+                        && !key.starts_with(principal_prefix.as_bytes())
+                })
                 .count();
             cursor = next;
             if cursor == 0 {
@@ -245,6 +575,7 @@ impl SessionStore for RedisStore {
         tracing::debug!("storing session by id `{}`", id);
         let mut write = session.begin_backend_write(&origin, true).await?;
         let mut conn = self.conn.clone();
+        let principal_prefix = self.principal_prefix();
         if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != id) {
             let ttl = match captured.expiry {
                 // Expired rotations still verify the source and target atomically
@@ -255,12 +586,23 @@ impl SessionStore for RedisStore {
                 },
                 None => 0,
             };
+            let new_pkey = captured
+                .principal
+                .as_deref()
+                .map(|p| self.principal_key(p))
+                .unwrap_or_default();
             let rotated = eval_rotate(
                 &mut conn,
                 &self.key(old_id),
                 &self.key(&id),
+                &new_pkey,
                 &captured.json,
                 ttl,
+                old_id,
+                &id,
+                principal_score(captured.expiry),
+                now_unix_millis(),
+                &principal_prefix,
             )
             .await?;
             if rotated == 0 {
@@ -276,7 +618,7 @@ impl SessionStore for RedisStore {
             }
             if let Err(error) = write.finish() {
                 write.require_cleanup();
-                let _: () = conn.del(self.key(&id)).await?;
+                let _ = eval_destroy(&mut conn, &self.key(&id), &id, &principal_prefix).await?;
                 write.confirm_removed();
                 return Err(error);
             }
@@ -285,22 +627,66 @@ impl SessionStore for RedisStore {
             return Ok(session.into_cookie_value());
         }
         let ttl = captured.expires_in();
-        if captured.expiry.is_some() && ttl.is_none() {
-            if origin.is_some() {
-                let removed: usize = conn.del(self.key(&id)).await?;
-                if removed == 0 {
-                    return Err(crate::SessionConflict.into());
-                }
-                write.finish()?;
+        if origin.is_some() || captured.principal.is_some() {
+            let ttl_ms = match captured.expiry {
+                Some(_) => match ttl {
+                    Some(ttl) => i64::try_from(ttl_millis(ttl)?)?,
+                    None => -1,
+                },
+                None => 0,
+            };
+            let new_pkey = if ttl_ms < 0 {
+                String::new()
             } else {
-                let exists: bool = conn.exists(self.key(&id)).await?;
-                if exists {
-                    return Err(crate::SessionConflict.into());
-                }
+                captured
+                    .principal
+                    .as_deref()
+                    .map(|p| self.principal_key(p))
+                    .unwrap_or_default()
+            };
+            let mode = if origin.is_some() { "XX" } else { "NX" };
+            let saved = eval_store(
+                &mut conn,
+                &self.key(&id),
+                &new_pkey,
+                &captured.json,
+                ttl_ms,
+                mode,
+                &id,
+                principal_score(captured.expiry),
+                now_unix_millis(),
+                &principal_prefix,
+            )
+            .await?;
+            if saved == 0 {
+                return Err(crate::SessionConflict.into());
+            }
+            if ttl_ms < 0 {
                 if let Err(error) = write.finish() {
                     write.confirm_removed();
                     return Err(error);
                 }
+                session.acknowledge_revision(captured.revision);
+                return Ok(None);
+            }
+            if let Err(error) = write.finish() {
+                write.require_cleanup();
+                let _ = eval_destroy(&mut conn, &self.key(&id), &id, &principal_prefix).await?;
+                write.confirm_removed();
+                return Err(error);
+            }
+            session.mark_persisted();
+            session.acknowledge_revision(captured.revision);
+            return Ok(session.into_cookie_value());
+        }
+        if captured.expiry.is_some() && ttl.is_none() {
+            let exists: bool = conn.exists(self.key(&id)).await?;
+            if exists {
+                return Err(crate::SessionConflict.into());
+            }
+            if let Err(error) = write.finish() {
+                write.confirm_removed();
+                return Err(error);
             }
             session.acknowledge_revision(captured.revision);
             return Ok(None);
@@ -311,7 +697,7 @@ impl SessionStore for RedisStore {
             let millis = ttl_millis(ttl)?;
             command.arg("PX").arg(millis);
         }
-        command.arg(if origin.is_some() { "XX" } else { "NX" });
+        command.arg("NX");
         let saved: Option<String> = command.query_async(&mut conn).await?;
         if saved.is_none() {
             return Err(crate::SessionConflict.into());
@@ -333,6 +719,7 @@ impl SessionStore for RedisStore {
         };
         let id = touch.id.clone();
         tracing::debug!("touching session by id `{}`", id);
+        let principal_prefix = self.principal_prefix();
         let origin = touch.origin.clone();
         let ttl = match touch.expiry {
             Some(_) => match touch.expires_in() {
@@ -353,6 +740,10 @@ impl SessionStore for RedisStore {
             &expected_prefix,
             &new_prefix,
             ttl,
+            &id,
+            principal_score(touch.expiry),
+            now_unix_millis(),
+            &principal_prefix,
         )
         .await?;
         match touched {
@@ -373,7 +764,7 @@ impl SessionStore for RedisStore {
         }
         if let Err(error) = write.finish() {
             write.require_cleanup();
-            let _: () = conn.del(self.key(&id)).await?;
+            let _ = eval_destroy(&mut conn, &self.key(&id), &id, &principal_prefix).await?;
             write.confirm_removed();
             return Err(error);
         }
@@ -385,7 +776,13 @@ impl SessionStore for RedisStore {
         tracing::debug!("destroying session by id `{}`", session.id());
         let deletion = session.begin_delete().await?;
         let mut conn = self.conn.clone();
-        let _: () = conn.del(self.key(deletion.id())).await?;
+        let _ = eval_destroy(
+            &mut conn,
+            &self.key(deletion.id()),
+            deletion.id(),
+            &self.principal_prefix(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -426,6 +823,12 @@ impl SessionStore for RedisStore {
     }
 }
 
+impl PrincipalSessionStore for RedisStore {
+    async fn destroy_principal(&self, principal: &str) -> Result<u64> {
+        RedisStore::destroy_principal(self, principal).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -456,7 +859,10 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
         use tokio::task::JoinHandle;
 
-        use super::{ROTATE_LUA, ROTATE_SHA1, TOUCH_LUA, TOUCH_SHA1};
+        use super::{
+            DESTROY_LUA, DESTROY_SHA1, ROTATE_LUA, ROTATE_SHA1, STORE_LUA, STORE_SHA1, TOUCH_LUA,
+            TOUCH_SHA1,
+        };
         use crate::{RedisStore, Session, SessionConflict, SessionStore};
 
         #[derive(Default)]
@@ -464,8 +870,12 @@ mod tests {
             kv: HashMap<Vec<u8>, Vec<u8>>,
             rotate_cached: bool,
             touch_cached: bool,
+            store_cached: bool,
+            destroy_cached: bool,
             evalsha_calls: usize,
             eval_calls: usize,
+            touch_evalsha_calls: usize,
+            touch_eval_calls: usize,
             del_calls: usize,
         }
 
@@ -504,8 +914,8 @@ mod tests {
         fn exec_rotate(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
             let old_key = &args[3];
             let new_key = &args[4];
-            let payload = &args[5];
-            let ttl: i64 = std::str::from_utf8(&args[6]).unwrap().parse().unwrap();
+            let payload = &args[6];
+            let ttl: i64 = std::str::from_utf8(&args[7]).unwrap().parse().unwrap();
             if !state.kv.contains_key(old_key) || state.kv.contains_key(new_key) {
                 return b":0\r\n";
             }
@@ -543,6 +953,37 @@ mod tests {
             updated.extend_from_slice(&tail[rel_pos..]);
             state.kv.insert(key.clone(), updated);
             b":1\r\n"
+        }
+
+        fn exec_store(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
+            let key = &args[3];
+            let payload = &args[5];
+            let ttl: i64 = std::str::from_utf8(&args[6]).unwrap().parse().unwrap();
+            let mode = std::str::from_utf8(&args[7]).unwrap();
+            if mode == "XX" {
+                if !state.kv.contains_key(key) {
+                    return b":0\r\n";
+                }
+            } else if state.kv.contains_key(key) {
+                return b":0\r\n";
+            }
+            if ttl < 0 {
+                if mode == "XX" {
+                    state.kv.remove(key);
+                }
+                return b":1\r\n";
+            }
+            state.kv.insert(key.clone(), payload.clone());
+            b":1\r\n"
+        }
+
+        fn exec_destroy(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
+            let key = &args[3];
+            if state.kv.remove(key).is_some() {
+                b":1\r\n"
+            } else {
+                b":0\r\n"
+            }
         }
 
         async fn spawn_mock_redis() -> std::io::Result<MockRedis> {
@@ -609,8 +1050,23 @@ mod tests {
                                                     .to_vec()
                                             }
                                         } else if args[1] == TOUCH_SHA1.as_bytes() {
+                                            s.touch_evalsha_calls += 1;
                                             if s.touch_cached {
                                                 exec_touch(&mut s, &args).to_vec()
+                                            } else {
+                                                b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
+                                                    .to_vec()
+                                            }
+                                        } else if args[1] == STORE_SHA1.as_bytes() {
+                                            if s.store_cached {
+                                                exec_store(&mut s, &args).to_vec()
+                                            } else {
+                                                b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
+                                                    .to_vec()
+                                            }
+                                        } else if args[1] == DESTROY_SHA1.as_bytes() {
+                                            if s.destroy_cached {
+                                                exec_destroy(&mut s, &args).to_vec()
                                             } else {
                                                 b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
                                                     .to_vec()
@@ -625,8 +1081,15 @@ mod tests {
                                             s.rotate_cached = true;
                                             exec_rotate(&mut s, &args).to_vec()
                                         } else if args[1] == TOUCH_LUA.as_bytes() {
+                                            s.touch_eval_calls += 1;
                                             s.touch_cached = true;
                                             exec_touch(&mut s, &args).to_vec()
+                                        } else if args[1] == STORE_LUA.as_bytes() {
+                                            s.store_cached = true;
+                                            exec_store(&mut s, &args).to_vec()
+                                        } else if args[1] == DESTROY_LUA.as_bytes() {
+                                            s.destroy_cached = true;
+                                            exec_destroy(&mut s, &args).to_vec()
                                         } else {
                                             panic!("unexpected EVAL script");
                                         }
@@ -777,8 +1240,8 @@ mod tests {
             assert!(store.touch_session(second_touch).await?.is_none());
             {
                 let s = mock.state.lock().unwrap();
-                assert_eq!(s.evalsha_calls, 2);
-                assert_eq!(s.eval_calls, 1);
+                assert_eq!(s.touch_evalsha_calls, 2);
+                assert_eq!(s.touch_eval_calls, 1);
             }
 
             // Touching a revoked session returns SessionConflict.

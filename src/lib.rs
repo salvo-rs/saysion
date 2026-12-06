@@ -55,6 +55,7 @@ mod cookie_store;
 mod error;
 mod expired_store;
 mod memory_store;
+mod principal_store;
 mod session;
 mod session_lifecycle;
 mod session_save;
@@ -83,6 +84,7 @@ pub use expired_store::ExpiredSessionStore;
 pub use memory_store::MemoryStore;
 #[cfg(feature = "mongodb")]
 pub use mongodb_store::MongoDbStore;
+pub use principal_store::PrincipalSessionStore;
 #[cfg(feature = "redis")]
 pub use redis_store::RedisStore;
 pub use session::Session;

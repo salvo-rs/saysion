@@ -448,7 +448,7 @@ async fn mysql_prefix_index_does_not_replace_the_full_expiry_index() {
     let names: std::collections::HashSet<String> = rows
         .iter()
         .map(|row| row.try_get("Key_name").unwrap())
-        .filter(|name: &String| name != "PRIMARY")
+        .filter(|name: &String| name != "PRIMARY" && !name.starts_with("saysion_principal_"))
         .collect();
     sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
         .execute(&pool)

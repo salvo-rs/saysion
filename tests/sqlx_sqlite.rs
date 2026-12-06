@@ -195,7 +195,7 @@ async fn sqlite_reuses_not_null_shorthand_partial_index_and_serializes_alias_mig
     let store = SqlxSqliteStore::new(pool.clone());
     store.migrate().await?;
     let (index_count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'saysion_sessions' AND sql IS NOT NULL",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'saysion_sessions' AND sql IS NOT NULL AND name NOT LIKE 'saysion_principal_%'",
     )
     .fetch_one(&pool)
     .await?;
@@ -224,7 +224,7 @@ async fn sqlite_reuses_not_null_shorthand_partial_index_and_serializes_alias_mig
     let _ = std::fs::remove_file(&db_path);
     mig_outcome.0?;
     mig_outcome.1?;
-    assert_eq!(index_row?.0, 1);
+    assert_eq!(index_row?.0, 2);
     Ok(())
 }
 

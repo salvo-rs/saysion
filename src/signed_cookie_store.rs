@@ -151,12 +151,9 @@ impl ClientSessionCodec for SignedCookieStore {
         if !authenticated {
             return Ok(None);
         }
-        let Ok((session, rest)) = postcard::take_from_bytes::<Session>(payload) else {
+        let Ok(session) = Session::decode_postcard_slice(payload) else {
             return Ok(None);
         };
-        if !rest.is_empty() {
-            return Ok(None);
-        }
         Ok(session.validate())
     }
 
