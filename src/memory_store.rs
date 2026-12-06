@@ -736,7 +736,7 @@ mod tests {
     async fn loading_expired_records_never_copies_the_session_payload() -> Result {
         let store = MemoryStore::new();
         let mut session = Session::new();
-        session.insert_raw("large", "x".repeat(1 << 20));
+        session.insert("large", "x".repeat(1 << 20))?;
         session.set_expiry(time::OffsetDateTime::now_utc() - Duration::from_secs(1));
         let cookie = store.store_session(session).await?.unwrap();
         let before = crate::session::SNAPSHOT_CALLS.with(|calls| calls.get());

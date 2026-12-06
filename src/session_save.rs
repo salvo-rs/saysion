@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::session::RawJson;
 use crate::{Result, Session, SessionConflict};
 
 /// The immutable serialized representation captured for a server-side save.
@@ -8,11 +9,20 @@ use crate::{Result, Session, SessionConflict};
 /// Its JSON and postcard fields match [`Session`], but it has no mutation or
 /// lifecycle methods. Cloning it shares the immutable map via `Arc` without
 /// copying keys or values, and cannot modify the pending save's contents.
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone)]
 pub struct SessionSnapshot {
     id: String,
     expiry: Option<time::OffsetDateTime>,
-    data: Arc<HashMap<String, String>>,
+    data: Arc<HashMap<String, RawJson>>,
+}
+
+impl serde::Serialize for SessionSnapshot {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        crate::session::serialize_wire_session(&self.id, self.expiry, &self.data, serializer)
+    }
 }
 
 impl std::fmt::Debug for SessionSnapshot {
@@ -27,7 +37,7 @@ impl SessionSnapshot {
     pub(crate) fn new(
         id: String,
         expiry: Option<time::OffsetDateTime>,
-        data: Arc<HashMap<String, String>>,
+        data: Arc<HashMap<String, RawJson>>,
     ) -> Self {
         Self { id, expiry, data }
     }
@@ -44,7 +54,7 @@ impl SessionSnapshot {
 
     /// Read a captured raw JSON value without acquiring a session lock.
     pub fn get_raw(&self, key: &str) -> Option<&str> {
-        self.data.get(key).map(String::as_str)
+        self.data.get(key).map(RawJson::as_str)
     }
 
     /// Serialize this snapshot to JSON in the wire format expected by [`Session`].

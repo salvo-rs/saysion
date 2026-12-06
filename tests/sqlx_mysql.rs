@@ -167,7 +167,7 @@ async fn oversized_mysql_sessions_fail_locally_and_remain_retryable() {
         .unwrap();
     let store = SqlxMySqlStore::new(pool.clone());
     let mut session = Session::new();
-    session.insert_raw("payload", "x".repeat(65_535));
+    session.insert("payload", "x".repeat(65_535)).unwrap();
     let error = tokio::time::timeout(Duration::from_secs(1), store.store_session(session.clone()))
         .await
         .expect("the complete JSON byte limit is checked before backend I/O")
