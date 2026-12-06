@@ -55,9 +55,7 @@ impl Lifecycle {
 }
 
 fn uncertain_write() -> crate::Error {
-    crate::Error::new(SessionConflict).context(
-        "a previous session creation or rotation has an uncertain outcome; reload confirmed backend state before retrying",
-    )
+    crate::Error::Conflict(SessionConflict)
 }
 
 /// An asynchronous same-lineage write guard, held across backend I/O.

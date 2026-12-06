@@ -357,7 +357,11 @@ impl SessionStore for RedisStore {
         .await?;
         match touched {
             0 => return Err(crate::SessionConflict.into()),
-            -1 => anyhow::bail!("stored Redis session has unrecognized JSON layout"),
+            -1 => {
+                return Err(crate::SessionError::codec(
+                    "stored Redis session has unrecognized JSON layout",
+                ));
+            }
             _ => {}
         }
         if ttl < 0 {

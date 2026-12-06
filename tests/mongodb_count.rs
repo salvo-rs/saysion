@@ -127,17 +127,20 @@ async fn exact_counts_use_id_index_and_keep_cloned_collection_names() -> saysion
         (&original, "saysion_sessions"),
     ] {
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), store.count()).await??,
+            tokio::time::timeout(Duration::from_secs(5), store.count())
+                .await
+                .expect("count timed out")?,
             7
         );
         let command = tokio::time::timeout(Duration::from_secs(2), peer.commands.recv())
-            .await?
+            .await
+            .expect("command receive timed out")
             .unwrap();
-        assert_eq!(command.get_str("aggregate")?, expected_name);
-        assert_eq!(command.get_str("$db")?, "audit");
-        assert_eq!(command.get_str("hint")?, "_id_");
+        assert_eq!(command.get_str("aggregate").unwrap(), expected_name);
+        assert_eq!(command.get_str("$db").unwrap(), "audit");
+        assert_eq!(command.get_str("hint").unwrap(), "_id_");
         assert!(
-            command.get_array("pipeline")?.iter().any(|stage| {
+            command.get_array("pipeline").unwrap().iter().any(|stage| {
                 stage
                     .as_document()
                     .is_some_and(|doc| doc.contains_key("$group"))

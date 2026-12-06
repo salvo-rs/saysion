@@ -15,7 +15,8 @@ async fn sqlite_first_save_and_same_lineage_deletion_have_a_consistent_outcome()
         "saysion-first-save-{}-{}.sqlite",
         std::process::id(),
         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
             .as_nanos()
     ));
     let options = SqliteConnectOptions::new()
@@ -54,7 +55,8 @@ async fn sqlite_first_save_and_same_lineage_deletion_have_a_consistent_outcome()
     let (saved, deleted) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(save, deletion)
     })
-    .await?;
+    .await
+    .expect("save and deletion timed out");
     assert!(
         saved
             .unwrap_err()

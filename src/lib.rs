@@ -46,11 +46,13 @@
     unused_qualifications
 )]
 
-pub use anyhow::Error;
-/// An anyhow::Result with default return type of ()
-pub type Result<T = ()> = std::result::Result<T, Error>;
+/// Primary error type returned by `saysion` operations.
+pub type Error = SessionError;
+/// A `Result` alias defaulting to `()` and using [`SessionError`].
+pub type Result<T = ()> = std::result::Result<T, SessionError>;
 
 mod cookie_store;
+mod error;
 mod expired_store;
 mod memory_store;
 mod session;
@@ -74,6 +76,7 @@ mod redis_store;
 mod sqlx_store;
 
 pub use cookie_store::CookieStore;
+pub use error::SessionError;
 pub use expired_store::ExpiredSessionStore;
 pub use memory_store::MemoryStore;
 pub use session::Session;

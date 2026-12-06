@@ -89,7 +89,8 @@ async fn assert_binary_keys(prefix: &str, pattern: &'static str) -> saysion::Res
     store.clear_store().await?;
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), peer.unlinked.recv())
-            .await?
+            .await
+            .expect("unlink timed out")
             .unwrap(),
         keys
     );

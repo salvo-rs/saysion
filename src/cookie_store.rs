@@ -1,4 +1,4 @@
-use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities};
+use crate::{ClientSessionCodec, Result, Session, SessionError, SessionStore, StoreCapabilities};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
 const MAX_VALUE_LEN: usize = 3800;
@@ -46,27 +46,40 @@ impl CookieStore {
         cookie_value: &str,
         max_encoded_len: usize,
     ) -> Result<Option<Session>> {
-        anyhow::ensure!(
-            cookie_value.len() <= max_encoded_len,
-            "encoded cookie session exceeds {max_encoded_len} bytes"
-        );
+        if cookie_value.len() > max_encoded_len {
+            return Err(SessionError::payload_too_large(
+                max_encoded_len,
+                format!("encoded cookie session exceeds {max_encoded_len} bytes"),
+            ));
+        }
         if max_encoded_len <= MAX_VALUE_LEN {
             let mut decoded = [0_u8; MAX_BINARY_LEN];
             let len = BASE64_STANDARD
                 .decode_slice(cookie_value, &mut decoded)
                 .map_err(|error| match error {
-                    base64::DecodeSliceError::DecodeError(error) => anyhow::Error::from(error),
+                    base64::DecodeSliceError::DecodeError(error) => SessionError::from(error),
                     base64::DecodeSliceError::OutputSliceTooSmall => {
-                        anyhow::anyhow!("decoded cookie session exceeds {MAX_BINARY_LEN} bytes")
+                        SessionError::payload_too_large(
+                            MAX_BINARY_LEN,
+                            format!("decoded cookie session exceeds {MAX_BINARY_LEN} bytes"),
+                        )
                     }
                 })?;
             let (session, rest) = postcard::take_from_bytes::<Session>(&decoded[..len])?;
-            anyhow::ensure!(rest.is_empty(), "trailing bytes in cookie session payload");
+            if !rest.is_empty() {
+                return Err(SessionError::invalid_token(
+                    "trailing bytes in cookie session payload",
+                ));
+            }
             Ok(session.validate())
         } else {
             let serialized = BASE64_STANDARD.decode(cookie_value)?;
             let (session, rest) = postcard::take_from_bytes::<Session>(&serialized)?;
-            anyhow::ensure!(rest.is_empty(), "trailing bytes in cookie session payload");
+            if !rest.is_empty() {
+                return Err(SessionError::invalid_token(
+                    "trailing bytes in cookie session payload",
+                ));
+            }
             Ok(session.validate())
         }
     }
@@ -86,16 +99,25 @@ impl CookieStore {
             let (serialized, revision) = session
                 .serialize_bounded(&mut buffer[..max_binary_len])
                 .map_err(|error| {
-                anyhow::anyhow!("cookie session serialization failed: {error}")
+                if matches!(error, postcard::Error::SerializeBufferFull) {
+                    SessionError::payload_too_large(
+                        max_encoded_len,
+                        format!("encoded cookie session exceeds {max_encoded_len} bytes"),
+                    )
+                } else {
+                    SessionError::from(error)
+                }
             })?;
             (BASE64_STANDARD.encode(&*serialized), revision)
         } else {
             let (serialized, revision) = session.serialize_postcard()?;
             let encoded = BASE64_STANDARD.encode(&serialized);
-            anyhow::ensure!(
-                encoded.len() <= max_encoded_len,
-                "encoded cookie session exceeds {max_encoded_len} bytes"
-            );
+            if encoded.len() > max_encoded_len {
+                return Err(SessionError::payload_too_large(
+                    max_encoded_len,
+                    format!("encoded cookie session exceeds {max_encoded_len} bytes"),
+                ));
+            }
             (encoded, revision)
         };
         if session.is_destroyed() {

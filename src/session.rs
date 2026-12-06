@@ -1022,10 +1022,11 @@ impl Session {
     /// with another request-local clone of the input.
     pub fn validate_loaded(mut self, cookie_value: &str) -> crate::Result<Option<Self>> {
         let expected = Self::id_from_cookie_value(cookie_value)?;
-        anyhow::ensure!(
-            self.id() == expected,
-            "stored session ID does not match cookie"
-        );
+        if self.id() != expected {
+            return Err(crate::SessionError::invalid_token(
+                "stored session ID does not match cookie",
+            ));
+        }
         if self.is_expired() {
             return Ok(None);
         }
@@ -1651,9 +1652,9 @@ impl Session {
     /// on error; an excessive TTL never turns the session into a permanent one.
     pub fn try_expire_in(&mut self, ttl: std::time::Duration) -> crate::Result {
         let ttl = time::Duration::try_from(ttl)?;
-        let expiry = DateTime::now_utc()
-            .checked_add(ttl)
-            .ok_or_else(|| anyhow::anyhow!("session expiry exceeds the supported date range"))?;
+        let expiry = DateTime::now_utc().checked_add(ttl).ok_or_else(|| {
+            crate::SessionError::invalid_input("session expiry exceeds the supported date range")
+        })?;
         self.set_expiry(expiry);
         Ok(())
     }

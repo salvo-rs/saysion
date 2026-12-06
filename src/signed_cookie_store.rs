@@ -99,10 +99,11 @@ impl SignedCookieStore {
     }
 
     fn key(bytes: &[u8]) -> Result<Hmac<Sha256>> {
-        anyhow::ensure!(
-            bytes.len() >= 32,
-            "cookie signing keys require at least 32 bytes"
-        );
+        if bytes.len() < 32 {
+            return Err(crate::SessionError::invalid_input(
+                "cookie signing keys require at least 32 bytes",
+            ));
+        }
         Ok(Hmac::<Sha256>::new_from_slice(bytes)?)
     }
 

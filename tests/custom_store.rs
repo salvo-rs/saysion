@@ -104,7 +104,8 @@ async fn same_lineage_deletion_waits_for_an_accepted_first_write() -> Result {
     let (saved, deleted) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(save, deletion)
     })
-    .await?;
+    .await
+    .expect("save and delete timed out");
     assert!(
         saved
             .unwrap_err()
@@ -205,7 +206,8 @@ async fn destruction_between_the_precheck_and_completion_does_not_confirm_remova
     let error = save.complete_with_guard(write).unwrap_err();
     assert!(error.downcast_ref::<SessionConflict>().is_some());
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), deletion)
-        .await?
+        .await
+        .expect("deletion timed out")
         .unwrap_err();
     assert!(error.downcast_ref::<SessionConflict>().is_some());
     assert!(store.records.lock().unwrap().contains_key(&target));

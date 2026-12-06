@@ -37,10 +37,11 @@ struct PrebuiltSql {
 }
 
 fn cleanup_limit(limit: u32) -> crate::Result<i64> {
-    anyhow::ensure!(
-        (1..=MAX_CLEANUP_BATCH_SIZE).contains(&limit),
-        "cleanup batch size must be between 1 and {MAX_CLEANUP_BATCH_SIZE}"
-    );
+    if !(1..=MAX_CLEANUP_BATCH_SIZE).contains(&limit) {
+        return Err(crate::SessionError::invalid_input(format!(
+            "cleanup batch size must be between 1 and {MAX_CLEANUP_BATCH_SIZE}"
+        )));
+    }
     Ok(i64::from(limit))
 }
 
@@ -218,11 +219,15 @@ macro_rules! impl_sqlx_session_store {
 
             async fn store_session(&self, session: Session) -> crate::Result<Option<String>> {
                 let captured = session.serialize_json()?;
-                if let Some(max_bytes) = $max_json_bytes {
-                    anyhow::ensure!(
-                        captured.json.len() <= max_bytes,
-                        "serialized MySQL session exceeds the TEXT limit of {max_bytes} bytes"
-                    );
+                if let Some(max_bytes) = $max_json_bytes
+                    && captured.json.len() > max_bytes
+                {
+                    return Err(crate::SessionError::payload_too_large(
+                        max_bytes,
+                        format!(
+                            "serialized MySQL session exceeds the TEXT limit of {max_bytes} bytes"
+                        ),
+                    ));
                 }
                 // Any local size rejection above has not attempted a backend
                 // write, so it must not consume a fresh session's insert authority.
@@ -1021,10 +1026,11 @@ mod mysql {
                 .bind(MYSQL_MIGRATE_LOCK_TIMEOUT_SECS)
                 .fetch_one(guard.conn_mut())
                 .await?;
-            anyhow::ensure!(
-                acquired == Some(1),
-                "timed out waiting for MySQL session migration lock"
-            );
+            if acquired != Some(1) {
+                return Err(crate::SessionError::invalid_input(
+                    "timed out waiting for MySQL session migration lock",
+                ));
+            }
             let sql = format!(
                 "CREATE TABLE IF NOT EXISTS {table} (\
                     id VARCHAR(128) PRIMARY KEY NOT NULL, \
@@ -1049,14 +1055,18 @@ mod mysql {
                 .iter()
                 .find(|row| row.try_get::<&str, _>("Name").ok() == Some(name.as_str()))
                 .or_else(|| (statuses.len() == 1).then(|| &statuses[0]))
-                .ok_or_else(|| anyhow::anyhow!("could not identify MySQL session table"))?;
+                .ok_or_else(|| {
+                    crate::SessionError::invalid_input("could not identify MySQL session table")
+                })?;
             let engine: Option<String> = status.try_get("Engine")?;
-            anyhow::ensure!(
-                engine
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("InnoDB")),
-                "MySQL session table must use InnoDB for atomic rotation; convert the existing table explicitly before using this store"
-            );
+            if !engine
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("InnoDB"))
+            {
+                return Err(crate::SessionError::invalid_input(
+                    "MySQL session table must use InnoDB for atomic rotation; convert the existing table explicitly before using this store",
+                ));
+            }
             // Connection encoding does not change the storage charset of an
             // existing column. Reject incompatible legacy tables instead of
             // allowing strict-mode failures or non-strict character replacement.
@@ -1066,12 +1076,14 @@ mod mysql {
             .fetch_one(guard.conn_mut())
             .await?;
             let collation: Option<String> = column.try_get("Collation")?;
-            anyhow::ensure!(
-                collation
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with("utf8mb4_")),
-                "MySQL session column must use utf8mb4; migrate the existing column explicitly before using this store"
-            );
+            if !collation
+                .as_deref()
+                .is_some_and(|name| name.starts_with("utf8mb4_"))
+            {
+                return Err(crate::SessionError::invalid_input(
+                    "MySQL session column must use utf8mb4; migrate the existing column explicitly before using this store",
+                ));
+            }
             if !has_expiry_index(guard.conn_mut(), table).await? {
                 let sql = format!(
                     "CREATE INDEX {} ON {} (expires, id)",
