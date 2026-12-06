@@ -66,3 +66,52 @@ async fn sqlite_store_supports_principal_revocation() -> saysion::Result {
     store.migrate().await?;
     assert_principal_revocation(&store).await
 }
+
+#[test]
+fn cookie_stores_decode_legacy_three_field_postcard_and_roundtrip_principal() -> saysion::Result {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use saysion::{ClientSessionCodec, CookieStore};
+    use std::collections::HashMap;
+
+    #[derive(serde::Serialize)]
+    struct LegacyThreeFieldCookie<'a> {
+        id: &'a str,
+        expiry: Option<time::OffsetDateTime>,
+        data: HashMap<&'a str, &'a str>,
+    }
+
+    let legacy = LegacyThreeFieldCookie {
+        id: "legacy-cookie-id",
+        expiry: None,
+        data: HashMap::from([("user", "\"alice\"")]),
+    };
+    let legacy_bytes = postcard::to_stdvec(&legacy)?;
+    let legacy_cookie = BASE64_STANDARD.encode(&legacy_bytes);
+
+    let store = CookieStore::new();
+    let loaded = store
+        .decode_session(&legacy_cookie)?
+        .expect("legacy 3-field cookie must decode");
+    assert_eq!(loaded.id(), "legacy-cookie-id");
+    assert_eq!(loaded.get::<String>("user").as_deref(), Some("alice"));
+    assert_eq!(loaded.principal(), None);
+
+    // Trailing 0x00 byte after a 3-field payload must still be rejected.
+    let mut bad_trailing = legacy_bytes;
+    bad_trailing.push(0x00);
+    assert!(
+        store
+            .decode_session(&BASE64_STANDARD.encode(&bad_trailing))
+            .is_err()
+    );
+
+    // Principal-bound sessions roundtrip through client cookie codecs.
+    let mut bound = Session::new();
+    bound.set_principal("acct:42");
+    bound.insert("role", "owner")?;
+    let cookie = store.encode_session(bound)?.unwrap();
+    let decoded = store.decode_session(&cookie)?.unwrap();
+    assert_eq!(decoded.principal().as_deref(), Some("acct:42"));
+    assert_eq!(decoded.get::<String>("role").as_deref(), Some("owner"));
+    Ok(())
+}

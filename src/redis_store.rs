@@ -113,6 +113,116 @@ async fn eval_rotate(
     }
 }
 
+// Maximum exact integer representable in IEEE-754 f64 (Redis ZSET score).
+const PERMANENT_PRINCIPAL_SCORE: i64 = 9_007_199_254_740_991;
+
+// Atomically update principal ZSET bindings, prune expired members, and keep
+// the index key's TTL aligned with the furthest-out member expiry.
+const PRINCIPAL_UPDATE_LUA: &str = "\
+local old_pkey = KEYS[1]\n\
+local new_pkey = KEYS[2]\n\
+local old_id = ARGV[1]\n\
+local new_id = ARGV[2]\n\
+local score = tonumber(ARGV[3])\n\
+local now_ms = tonumber(ARGV[4])\n\
+local perm_score = tonumber(ARGV[5])\n\
+if old_pkey ~= '' and old_id ~= '' then\n\
+    redis.call('ZREM', old_pkey, old_id)\n\
+end\n\
+if new_pkey ~= '' and new_id ~= '' then\n\
+    redis.call('ZADD', new_pkey, score, new_id)\n\
+    redis.call('ZREMRANGEBYSCORE', new_pkey, '-inf', now_ms)\n\
+    local top = redis.call('ZRANGE', new_pkey, -1, -1, 'WITHSCORES')\n\
+    if #top == 2 then\n\
+        local max_score = tonumber(top[2])\n\
+        if max_score >= perm_score then\n\
+            redis.call('PERSIST', new_pkey)\n\
+        else\n\
+            redis.call('PEXPIREAT', new_pkey, max_score)\n\
+        end\n\
+    end\n\
+end\n\
+return 1\n";
+
+// Atomically prune expired members, pop up to ARGV[2] live IDs from the
+// principal ZSET, and UNLINK their session keys without removing concurrent
+// additions made after this batch.
+const PRINCIPAL_DESTROY_LUA: &str = "\
+local pkey = KEYS[1]\n\
+local prefix = ARGV[1]\n\
+local batch = tonumber(ARGV[2])\n\
+local now_ms = tonumber(ARGV[3])\n\
+redis.call('ZREMRANGEBYSCORE', pkey, '-inf', now_ms)\n\
+local members = redis.call('ZRANGE', pkey, 0, batch - 1)\n\
+if #members == 0 then\n\
+    return {0, 0}\n\
+end\n\
+redis.call('ZREM', pkey, unpack(members))\n\
+local keys = {}\n\
+for i = 1, #members do\n\
+    keys[i] = prefix .. members[i]\n\
+end\n\
+local removed = redis.call('UNLINK', unpack(keys))\n\
+return {removed, #members}\n";
+
+fn now_unix_millis() -> i64 {
+    let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    i64::try_from(nanos / 1_000_000).unwrap_or(0)
+}
+
+fn principal_score(expiry: Option<time::OffsetDateTime>) -> i64 {
+    match expiry {
+        Some(ts) => {
+            let millis = ts.unix_timestamp_nanos().div_euclid(1_000_000);
+            i64::try_from(millis)
+                .unwrap_or(PERMANENT_PRINCIPAL_SCORE - 1)
+                .min(PERMANENT_PRINCIPAL_SCORE - 1)
+        }
+        None => PERMANENT_PRINCIPAL_SCORE,
+    }
+}
+
+async fn eval_principal_update(
+    conn: &mut ConnectionManager,
+    old_pkey: &str,
+    new_pkey: &str,
+    old_id: &str,
+    new_id: &str,
+    score: i64,
+    now_ms: i64,
+) -> std::result::Result<i64, redis::RedisError> {
+    redis::cmd("EVAL")
+        .arg(PRINCIPAL_UPDATE_LUA)
+        .arg(2)
+        .arg(old_pkey)
+        .arg(new_pkey)
+        .arg(old_id)
+        .arg(new_id)
+        .arg(score)
+        .arg(now_ms)
+        .arg(PERMANENT_PRINCIPAL_SCORE)
+        .query_async(conn)
+        .await
+}
+
+async fn eval_principal_destroy_batch(
+    conn: &mut ConnectionManager,
+    pkey: &str,
+    prefix: &str,
+    batch: usize,
+    now_ms: i64,
+) -> std::result::Result<(u64, usize), redis::RedisError> {
+    redis::cmd("EVAL")
+        .arg(PRINCIPAL_DESTROY_LUA)
+        .arg(1)
+        .arg(pkey)
+        .arg(prefix)
+        .arg(batch)
+        .arg(now_ms)
+        .query_async(conn)
+        .await
+}
+
 fn prefix_pattern(prefix: &str) -> String {
     let mut pattern = String::with_capacity(prefix.len() + 1);
     for character in prefix.chars() {
@@ -199,26 +309,29 @@ impl RedisStore {
 
     /// Destroy all sessions currently indexed under `principal`, returning the
     /// number of live session keys removed.
+    ///
+    /// Executes in atomic batched Lua steps (`ZREMRANGEBYSCORE` + `ZRANGE` +
+    /// `ZREM` + `UNLINK`) so expired entries are reclaimed and concurrent
+    /// sessions added for the same principal are preserved.
     pub async fn destroy_principal(&self, principal: &str) -> Result<u64> {
         let mut conn = self.conn.clone();
         let pkey = self.principal_key(principal);
-        let ids: Vec<String> = conn.smembers(&pkey).await?;
+        let now_ms = now_unix_millis();
         let mut removed = 0_u64;
-        if !ids.is_empty() {
-            let keys: Vec<String> = ids.iter().map(|id| self.key(id)).collect();
-            for batch in keys.chunks(SCAN_BATCH_SIZE) {
-                let count: u64 = redis::cmd("UNLINK")
-                    .arg(batch)
-                    .query_async(&mut conn)
-                    .await?;
-                removed += count;
+        loop {
+            let (batch_removed, popped) = eval_principal_destroy_batch(
+                &mut conn,
+                &pkey,
+                &self.prefix,
+                SCAN_BATCH_SIZE,
+                now_ms,
+            )
+            .await?;
+            removed += batch_removed;
+            if popped < SCAN_BATCH_SIZE {
+                return Ok(removed);
             }
         }
-        let _: usize = redis::cmd("UNLINK")
-            .arg(&pkey)
-            .query_async(&mut conn)
-            .await?;
-        Ok(removed)
     }
 
     /// Count sessions using incremental `SCAN` calls.
@@ -307,6 +420,19 @@ impl SessionStore for RedisStore {
                     write.confirm_removed();
                     return Err(error);
                 }
+                if let Some(old_principal) = captured.previous_principal.as_deref() {
+                    let old_pkey = self.principal_key(old_principal);
+                    let _ = eval_principal_update(
+                        &mut conn,
+                        &old_pkey,
+                        "",
+                        old_id,
+                        "",
+                        0,
+                        now_unix_millis(),
+                    )
+                    .await?;
+                }
                 session.acknowledge_revision(captured.revision);
                 return Ok(None);
             }
@@ -316,10 +442,27 @@ impl SessionStore for RedisStore {
                 write.confirm_removed();
                 return Err(error);
             }
-            if let Some(principal) = captured.principal.as_deref() {
-                let pkey = self.principal_key(principal);
-                let _: usize = conn.sadd(&pkey, &id).await?;
-                let _: usize = conn.srem(&pkey, old_id).await?;
+            if captured.previous_principal.is_some() || captured.principal.is_some() {
+                let old_pkey = captured
+                    .previous_principal
+                    .as_deref()
+                    .map(|p| self.principal_key(p))
+                    .unwrap_or_default();
+                let new_pkey = captured
+                    .principal
+                    .as_deref()
+                    .map(|p| self.principal_key(p))
+                    .unwrap_or_default();
+                let _ = eval_principal_update(
+                    &mut conn,
+                    &old_pkey,
+                    &new_pkey,
+                    old_id,
+                    &id,
+                    principal_score(captured.expiry),
+                    now_unix_millis(),
+                )
+                .await?;
             }
             session.mark_persisted();
             session.acknowledge_revision(captured.revision);
@@ -333,6 +476,19 @@ impl SessionStore for RedisStore {
                     return Err(crate::SessionConflict.into());
                 }
                 write.finish()?;
+                if let Some(old_principal) = captured.previous_principal.as_deref() {
+                    let old_pkey = self.principal_key(old_principal);
+                    let _ = eval_principal_update(
+                        &mut conn,
+                        &old_pkey,
+                        "",
+                        &id,
+                        "",
+                        0,
+                        now_unix_millis(),
+                    )
+                    .await?;
+                }
             } else {
                 let exists: bool = conn.exists(self.key(&id)).await?;
                 if exists {
@@ -363,8 +519,28 @@ impl SessionStore for RedisStore {
             write.confirm_removed();
             return Err(error);
         }
-        if let Some(principal) = captured.principal.as_deref() {
-            let _: usize = conn.sadd(self.principal_key(principal), &id).await?;
+        if captured.previous_principal.is_some() || captured.principal.is_some() {
+            let old_pkey = captured
+                .previous_principal
+                .as_deref()
+                .filter(|old| Some(*old) != captured.principal.as_deref())
+                .map(|p| self.principal_key(p))
+                .unwrap_or_default();
+            let new_pkey = captured
+                .principal
+                .as_deref()
+                .map(|p| self.principal_key(p))
+                .unwrap_or_default();
+            let _ = eval_principal_update(
+                &mut conn,
+                &old_pkey,
+                &new_pkey,
+                &id,
+                &id,
+                principal_score(captured.expiry),
+                now_unix_millis(),
+            )
+            .await?;
         }
         session.mark_persisted();
         session.acknowledge_revision(captured.revision);
@@ -427,13 +603,15 @@ impl SessionStore for RedisStore {
 
     async fn destroy_session(&self, mut session: Session) -> Result {
         tracing::debug!("destroying session by id `{}`", session.id());
-        let principal = session.principal();
+        let principal = session
+            .persisted_principal()
+            .or_else(|| session.principal());
         let deletion = session.begin_delete().await?;
         let mut conn = self.conn.clone();
         let _: () = conn.del(self.key(deletion.id())).await?;
         if let Some(principal) = principal {
             let _: usize = conn
-                .srem(self.principal_key(&principal), deletion.id())
+                .zrem(self.principal_key(&principal), deletion.id())
                 .await?;
         }
         Ok(())

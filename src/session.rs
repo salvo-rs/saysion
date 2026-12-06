@@ -134,6 +134,7 @@ struct SessionData {
 #[derive(Debug, Clone)]
 struct CapturedWrite {
     target_id: String,
+    target_principal: Option<String>,
     rotation_from: Option<String>,
     cookie_generation: u64,
     cookie: OutgoingCookie,
@@ -148,6 +149,7 @@ struct CapturedWrite {
 pub(crate) struct SessionShared {
     data: RwLock<SessionData>,
     persisted_id: RwLock<Option<String>>,
+    persisted_principal: RwLock<Option<String>>,
     // `(cookie_value, id)` generated lazily at most once for a fresh lineage.
     initial_identity: OnceLock<(String, String)>,
     id_chain: AppendChain<String>,
@@ -212,6 +214,8 @@ pub(crate) fn serialize_wire_session<S: Serializer>(
     .serialize(serializer)
 }
 
+const POSTCARD_PRINCIPAL_TAG: u8 = 1;
+
 impl Serialize for WireSession<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
@@ -226,12 +230,19 @@ impl Serialize for WireSession<'_> {
                 state.serialize_field("principal", principal)?;
             }
             state.end()
-        } else {
-            let mut state = serializer.serialize_struct("Session", 4)?;
+        } else if let Some(principal) = self.principal {
+            let mut state = serializer.serialize_struct("Session", 5)?;
             state.serialize_field("id", self.id)?;
             state.serialize_field("expiry", &self.expiry)?;
             state.serialize_field("data", self.data)?;
-            state.serialize_field("principal", &self.principal)?;
+            state.serialize_field("principal_tag", &POSTCARD_PRINCIPAL_TAG)?;
+            state.serialize_field("principal", principal)?;
+            state.end()
+        } else {
+            let mut state = serializer.serialize_struct("Session", 3)?;
+            state.serialize_field("id", self.id)?;
+            state.serialize_field("expiry", &self.expiry)?;
+            state.serialize_field("data", self.data)?;
             state.end()
         }
     }
@@ -253,8 +264,6 @@ struct OwnedBinaryWireSession {
     id: String,
     expiry: Option<DateTime>,
     data: HashMap<String, RawJson>,
-    #[serde(default)]
-    principal: Option<String>,
 }
 
 /// One captured save's acknowledgement and cancellation bookkeeping.
@@ -454,38 +463,9 @@ impl<'de> Deserialize<'de> for Session {
             (wire.id, wire.expiry, data, wire.principal)
         } else {
             let wire = OwnedBinaryWireSession::deserialize(deserializer)?;
-            (wire.id, wire.expiry, wire.data, wire.principal)
+            (wire.id, wire.expiry, wire.data, None)
         };
-        let shared = OnceLock::new();
-        if !data.is_empty() || principal.is_some() {
-            let id_chain = AppendChain::default();
-            id_chain.push(id.clone());
-            let expiry_chain = AppendChain::default();
-            if expiry.is_some() {
-                expiry_chain.push(expiry);
-            }
-            let _ = shared.set(Arc::new(SessionShared {
-                data: RwLock::new(SessionData {
-                    values: Arc::new(data),
-                    principal: principal.clone(),
-                    ..SessionData::default()
-                }),
-                id_chain,
-                expiry_chain,
-                ..SessionShared::default()
-            }));
-        }
-        Ok(Self {
-            unshared_id: Some(id),
-            unshared_expiry: expiry,
-            unshared_principal: principal,
-            unshared_cookie: OutgoingCookie::None,
-            unshared_metadata_changed: AtomicBool::new(false),
-            shared,
-            captured_write: std::sync::Mutex::new(None),
-            owns_cookie: true,
-            fresh: false,
-        })
+        Ok(Self::from_wire_parts(id, expiry, data, principal))
     }
 }
 
@@ -537,6 +517,8 @@ pub(crate) struct SerializedJson {
     pub(crate) id: String,
     pub(crate) expiry: Option<DateTime>,
     pub(crate) principal: Option<String>,
+    #[cfg(feature = "redis")]
+    pub(crate) previous_principal: Option<String>,
     pub(crate) json: String,
     pub(crate) revision: SaveRevision,
 }
@@ -592,6 +574,72 @@ fn generate_server_identity() -> (String, String) {
 }
 
 impl Session {
+    fn from_wire_parts(
+        id: String,
+        expiry: Option<DateTime>,
+        data: HashMap<String, RawJson>,
+        principal: Option<String>,
+    ) -> Self {
+        let shared = OnceLock::new();
+        if !data.is_empty() || principal.is_some() {
+            let id_chain = AppendChain::default();
+            id_chain.push(id.clone());
+            let expiry_chain = AppendChain::default();
+            if expiry.is_some() {
+                expiry_chain.push(expiry);
+            }
+            let _ = shared.set(Arc::new(SessionShared {
+                data: RwLock::new(SessionData {
+                    values: Arc::new(data),
+                    principal: principal.clone(),
+                    ..SessionData::default()
+                }),
+                id_chain,
+                expiry_chain,
+                ..SessionShared::default()
+            }));
+        }
+        Self {
+            unshared_id: Some(id),
+            unshared_expiry: expiry,
+            unshared_principal: principal,
+            unshared_cookie: OutgoingCookie::None,
+            unshared_metadata_changed: AtomicBool::new(false),
+            shared,
+            captured_write: std::sync::Mutex::new(None),
+            owns_cookie: true,
+            fresh: false,
+        }
+    }
+
+    /// Decode a postcard-encoded session, accepting both the legacy 3-field
+    /// `(id, expiry, data)` layout and the tagged 4-field layout carrying an
+    /// optional principal while rejecting any other trailing bytes.
+    pub(crate) fn decode_postcard_slice(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        let (wire, rest) = postcard::take_from_bytes::<OwnedBinaryWireSession>(bytes)?;
+        let principal = if rest.is_empty() {
+            None
+        } else {
+            let (&tag, after_tag) = rest
+                .split_first()
+                .ok_or(postcard::Error::DeserializeUnexpectedEnd)?;
+            if tag != POSTCARD_PRINCIPAL_TAG {
+                return Err(postcard::Error::DeserializeBadEncoding);
+            }
+            let (principal, trailing) = postcard::take_from_bytes::<String>(after_tag)?;
+            if !trailing.is_empty() {
+                return Err(postcard::Error::DeserializeBadEncoding);
+            }
+            Some(principal)
+        };
+        Ok(Self::from_wire_parts(
+            wire.id,
+            wire.expiry,
+            wire.data,
+            principal,
+        ))
+    }
+
     fn shared(&self) -> &Arc<SessionShared> {
         self.shared.get_or_init(|| {
             let id_chain = AppendChain::default();
@@ -624,6 +672,7 @@ impl Session {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(CapturedWrite {
             target_id: target_id.to_owned(),
+            target_principal: data.principal.clone(),
             rotation_from: data.rotation_from.clone(),
             cookie_generation: data.cookie_generation,
             cookie: data.cookie.clone(),
@@ -645,6 +694,7 @@ impl Session {
             .unwrap_or_else(|error| error.into_inner());
         *slot = Some(CapturedWrite {
             target_id: shared.current_id().to_owned(),
+            target_principal: data.principal.clone(),
             rotation_from: data.rotation_from.clone(),
             cookie_generation: data.cookie_generation,
             cookie: data.cookie.clone(),
@@ -772,10 +822,19 @@ impl Session {
                 json,
             ))
         })?;
+        #[cfg(feature = "redis")]
+        let previous_principal = self
+            .shared()
+            .persisted_principal
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         Ok(SerializedJson {
             id,
             expiry,
             principal,
+            #[cfg(feature = "redis")]
+            previous_principal,
             json,
             revision,
         })
@@ -894,9 +953,13 @@ impl Session {
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let (target_id, captured_rotation_from) = match captured {
-            Some(c) => (c.target_id, c.rotation_from),
-            None => (shared.current_id().to_owned(), data.rotation_from.clone()),
+        let (target_id, target_principal, captured_rotation_from) = match captured {
+            Some(c) => (c.target_id, c.target_principal, c.rotation_from),
+            None => (
+                shared.current_id().to_owned(),
+                data.principal.clone(),
+                data.rotation_from.clone(),
+            ),
         };
         let mut origin = shared
             .persisted_id
@@ -905,6 +968,10 @@ impl Session {
         // Never let a late update completion roll back a rotated identity.
         if origin.is_none() || captured_rotation_from.as_deref() == origin.as_deref() {
             *origin = Some(target_id.clone());
+            *shared
+                .persisted_principal
+                .write()
+                .unwrap_or_else(|error| error.into_inner()) = target_principal;
         }
         // If a sibling clone rotated while this write was in flight, record
         // this confirmed target as the pending rotation's persisted origin.
@@ -1072,6 +1139,7 @@ impl Session {
             return Err(crate::SessionConflict.into());
         }
         let current_expiry = self.expiry().copied();
+        let current_principal = self.principal();
         let isolated = match self.shared.take() {
             Some(mut arc) => {
                 if let Some(unique) = Arc::get_mut(&mut arc) {
@@ -1084,6 +1152,7 @@ impl Session {
                     data.persisted_revision = data.revision;
                     data.uncertain_save = false;
                     data.overlapping_saves = false;
+                    let persisted_principal = data.principal.clone();
                     unique.id_chain.clear();
                     unique.id_chain.push(expected.clone());
                     unique.expiry_chain.clear();
@@ -1094,17 +1163,19 @@ impl Session {
                         .persisted_id
                         .get_mut()
                         .unwrap_or_else(|error| error.into_inner()) = Some(expected.clone());
+                    *unique
+                        .persisted_principal
+                        .get_mut()
+                        .unwrap_or_else(|error| error.into_inner()) = persisted_principal;
                     *unique.creation_claimed.get_mut() = false;
                     *unique.destroy.get_mut() = false;
                     unique.lifecycle = crate::session_lifecycle::Lifecycle::default();
                     arc
                 } else {
-                    let values = Arc::clone(
-                        &arc.data
-                            .read()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .values,
-                    );
+                    let (values, principal) = {
+                        let data = arc.data.read().unwrap_or_else(|error| error.into_inner());
+                        (Arc::clone(&data.values), data.principal.clone())
+                    };
                     let id_chain = AppendChain::default();
                     id_chain.push(expected.clone());
                     let expiry_chain = AppendChain::default();
@@ -1114,11 +1185,13 @@ impl Session {
                     Arc::new(SessionShared {
                         data: RwLock::new(SessionData {
                             values,
+                            principal: principal.clone(),
                             ..SessionData::default()
                         }),
                         id_chain,
                         expiry_chain,
                         persisted_id: RwLock::new(Some(expected.clone())),
+                        persisted_principal: RwLock::new(principal),
                         ..SessionShared::default()
                     })
                 }
@@ -1131,9 +1204,14 @@ impl Session {
                     expiry_chain.push(current_expiry);
                 }
                 Arc::new(SessionShared {
+                    data: RwLock::new(SessionData {
+                        principal: current_principal.clone(),
+                        ..SessionData::default()
+                    }),
                     id_chain,
                     expiry_chain,
                     persisted_id: RwLock::new(Some(expected.clone())),
+                    persisted_principal: RwLock::new(current_principal.clone()),
                     ..SessionShared::default()
                 })
             }
@@ -1142,6 +1220,7 @@ impl Session {
         let _ = shared.set(isolated);
         self.unshared_id = Some(expected);
         self.unshared_expiry = current_expiry;
+        self.unshared_principal = current_principal;
         self.unshared_cookie = OutgoingCookie::None;
         self.unshared_metadata_changed = AtomicBool::new(false);
         self.shared = shared;
@@ -1597,6 +1676,17 @@ impl Session {
             data.cookie_generation = data.cookie_generation.wrapping_add(1);
             data.revision = data.revision.wrapping_add(1);
         }
+    }
+
+    #[cfg(feature = "redis")]
+    pub(crate) fn persisted_principal(&self) -> Option<String> {
+        self.shared.get().and_then(|shared| {
+            shared
+                .persisted_principal
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        })
     }
 
     /// Returns the optional application principal (such as a user or account
