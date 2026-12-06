@@ -379,6 +379,58 @@ impl Default for Session {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "redis",
+    feature = "mongodb",
+    feature = "sqlx-postgres",
+    feature = "sqlx-sqlite",
+    feature = "sqlx-mysql"
+))]
+pub(crate) struct SerializedJson {
+    pub(crate) id: String,
+    pub(crate) expiry: Option<DateTime>,
+    pub(crate) json: String,
+    pub(crate) revision: SaveRevision,
+}
+
+#[cfg(feature = "redis")]
+impl SerializedJson {
+    pub(crate) fn expires_in(&self) -> Option<std::time::Duration> {
+        expires_in_from(self.expiry)
+    }
+}
+
+#[cfg(any(
+    test,
+    feature = "redis",
+    feature = "mongodb",
+    feature = "sqlx-postgres",
+    feature = "sqlx-sqlite",
+    feature = "sqlx-mysql"
+))]
+pub(crate) struct PreparedTouch {
+    pub(crate) id: String,
+    pub(crate) expiry: Option<DateTime>,
+    pub(crate) origin: Option<String>,
+}
+
+#[cfg(feature = "redis")]
+impl PreparedTouch {
+    pub(crate) fn expires_in(&self) -> Option<std::time::Duration> {
+        expires_in_from(self.expiry)
+    }
+}
+
+fn expires_in_from(expiry: Option<DateTime>) -> Option<std::time::Duration> {
+    let dur = expiry? - DateTime::now_utc();
+    if dur.is_negative() {
+        None
+    } else {
+        std::time::Duration::try_from(dur).ok()
+    }
+}
+
 /// Generates a 64-byte server cookie value and its BLAKE3 session ID using a
 /// stack buffer, avoiding heap buffer allocation and Base64 re-decoding.
 fn generate_server_identity() -> (String, String) {
@@ -558,8 +610,17 @@ impl Session {
         feature = "sqlx-sqlite",
         feature = "sqlx-mysql"
     ))]
-    pub(crate) fn serialize_json(&self) -> Result<(String, SaveRevision), serde_json::Error> {
-        self.serialize_with(|wire| serde_json::to_string(wire))
+    pub(crate) fn serialize_json(&self) -> Result<SerializedJson, serde_json::Error> {
+        let ((id, expiry, json), revision) = self.serialize_with(|wire| {
+            let json = serde_json::to_string(wire)?;
+            Ok((wire.id.to_owned(), wire.expiry, json))
+        })?;
+        Ok(SerializedJson {
+            id,
+            expiry,
+            json,
+            revision,
+        })
     }
 
     pub(crate) fn serialize_postcard(&self) -> Result<(Vec<u8>, SaveRevision), postcard::Error> {
@@ -584,7 +645,15 @@ impl Session {
     }
 
     pub(crate) fn persistence_origin(&self) -> crate::Result<Option<String>> {
-        let current_id = self.id();
+        let captured = self
+            .captured_write
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let current_id = captured
+            .as_ref()
+            .map(|c| c.target_id.clone())
+            .unwrap_or_else(|| self.id().to_owned());
         let shared = self.shared();
         let origin = shared
             .persisted_id
@@ -597,17 +666,63 @@ impl Session {
         if let Some(id) = origin.as_deref()
             && id != current_id
         {
-            let rotation_from = shared
-                .data
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .rotation_from
-                .clone();
+            let rotation_from = match captured {
+                Some(c) => c.rotation_from,
+                None => shared
+                    .data
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .rotation_from
+                    .clone(),
+            };
             if rotation_from.as_deref() != Some(id) {
                 return Err(crate::SessionConflict.into());
             }
         }
         Ok(origin)
+    }
+
+    #[cfg(any(
+        test,
+        feature = "redis",
+        feature = "mongodb",
+        feature = "sqlx-postgres",
+        feature = "sqlx-sqlite",
+        feature = "sqlx-mysql"
+    ))]
+    pub(crate) fn prepare_touch(&self) -> crate::Result<Option<PreparedTouch>> {
+        if self.is_destroyed() {
+            return Err(crate::SessionConflict.into());
+        }
+        let shared = self.shared();
+        let data = shared
+            .data
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let origin = shared
+            .persisted_id
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let current_id = shared.current_id().to_owned();
+        if origin.is_none() && (!self.fresh || shared.creation_claimed.load(Ordering::Acquire)) {
+            return Err(crate::SessionConflict.into());
+        }
+        if origin.as_deref() != Some(current_id.as_str()) {
+            if let Some(id) = origin.as_deref()
+                && data.rotation_from.as_deref() != Some(id)
+            {
+                return Err(crate::SessionConflict.into());
+            }
+            return Ok(None);
+        }
+        let expiry = shared.current_expiry();
+        self.record_captured_write(&current_id, &data);
+        Ok(Some(PreparedTouch {
+            id: current_id,
+            expiry,
+            origin,
+        }))
     }
 
     pub(crate) fn mark_persisted(&self) {
@@ -680,7 +795,14 @@ impl Session {
         receipt: Option<Arc<()>>,
         can_outlive_future: bool,
     ) -> crate::Result<crate::SessionWriteGuard> {
-        let can_create = origin.as_deref() != Some(self.id());
+        let target_id = self
+            .captured_write
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|c| c.target_id.clone())
+            .unwrap_or_else(|| self.id().to_owned());
+        let can_create = origin.as_deref() != Some(target_id.as_str());
         let shared = Arc::clone(self.shared());
         let guard = shared
             .lifecycle
@@ -1541,12 +1663,7 @@ impl Session {
     /// # }
     /// ```
     pub fn expires_in(&self) -> Option<std::time::Duration> {
-        let dur = *self.expiry()? - DateTime::now_utc();
-        if dur.is_negative() {
-            None
-        } else {
-            std::time::Duration::try_from(dur).ok()
-        }
+        expires_in_from(self.expiry().copied())
     }
 
     /// takes the cookie value and consume this session.
@@ -1752,12 +1869,14 @@ mod persistence_tests {
         session.expire_in(std::time::Duration::from_secs(60));
         session.insert("value", 1_u64)?;
         let expected_json = serde_json::to_string(&session)?;
-        let (json, revision) = session.serialize_json()?;
-        assert_eq!(json, expected_json);
+        let captured = session.serialize_json()?;
+        assert_eq!(captured.id, session.id());
+        assert_eq!(captured.expiry, session.expiry().copied());
+        assert_eq!(captured.json, expected_json);
         session.insert("value", 2_u64)?;
-        session.acknowledge_revision(revision);
+        session.acknowledge_revision(captured.revision);
         assert!(session.data_changed());
-        let saved: Session = serde_json::from_str(&json)?;
+        let saved: Session = serde_json::from_str(&captured.json)?;
         assert_eq!(saved.id(), session.id());
         assert_eq!(saved.expiry(), session.expiry());
         assert_eq!(saved.get::<u64>("value"), Some(1));
@@ -1854,5 +1973,56 @@ mod persistence_tests {
             clone.persistence_origin().unwrap().as_deref(),
             Some(session.id())
         );
+    }
+
+    #[test]
+    fn serialize_json_and_prepare_touch_capture_identity_before_sibling_rotation() -> crate::Result
+    {
+        let session = Session::new();
+        let initial_id = session.id().to_owned();
+        let mut sibling = session.clone();
+        sibling.expire_in(std::time::Duration::from_secs(60));
+
+        let captured = session.serialize_json()?;
+        let initial_expiry = captured.expiry;
+        assert_eq!(captured.id, initial_id);
+        let parsed: Session = serde_json::from_str(&captured.json)?;
+        assert_eq!(parsed.id(), captured.id);
+        assert_eq!(parsed.expiry().copied(), initial_expiry);
+
+        // A sibling rotating after serialization must not alter the captured
+        // target identity or cookie for the in-flight write.
+        sibling.regenerate();
+        sibling.expire_in(std::time::Duration::from_secs(300));
+        assert_ne!(sibling.id(), captured.id);
+        assert_eq!(session.persistence_origin()?, None);
+        session.mark_persisted();
+        assert_eq!(
+            sibling.persistence_origin()?.as_deref(),
+            Some(initial_id.as_str())
+        );
+        let cookie = session.into_cookie_value().unwrap();
+        assert_eq!(Session::id_from_cookie_value(&cookie)?, initial_id);
+
+        // prepare_touch returns None when a rotation is pending and Some when
+        // persisted_id matches the current ID.
+        assert!(sibling.prepare_touch()?.is_none());
+        let loaded = parsed
+            .validate_loaded(&cookie)?
+            .expect("valid loaded session");
+        let loaded_id = loaded.id().to_owned();
+        let mut loaded_sibling = loaded.clone();
+        let touch = loaded.prepare_touch()?.expect("loaded session can touch");
+        assert_eq!(touch.id, loaded_id);
+        assert_eq!(touch.expiry, initial_expiry);
+        assert_eq!(touch.origin.as_deref(), Some(loaded_id.as_str()));
+        loaded_sibling.regenerate();
+        loaded.mark_persisted();
+        assert_eq!(
+            loaded_sibling.persistence_origin()?.as_deref(),
+            Some(loaded_id.as_str())
+        );
+        assert!(loaded.into_cookie_value().is_none());
+        Ok(())
     }
 }

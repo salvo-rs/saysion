@@ -54,10 +54,10 @@ fn now_unix() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
-fn expiry_unix(session: &Session) -> Option<i64> {
+fn expiry_unix(expiry: Option<OffsetDateTime>) -> Option<i64> {
     // Keep the existing seconds schema. Loads include this entire second and
     // validate the exact timestamp from the serialized session afterward.
-    session.expiry().map(|e| e.unix_timestamp())
+    expiry.map(|e| e.unix_timestamp())
 }
 
 fn parse_session(json: &str, cookie_value: &str) -> crate::Result<Option<Session>> {
@@ -98,9 +98,12 @@ async fn finish_touch<T>(
     Ok(session.into_cookie_value())
 }
 
-fn touch_prefix_args(id: &str, session: &Session) -> crate::Result<(String, String, String)> {
+fn touch_prefix_args(
+    id: &str,
+    expiry: Option<OffsetDateTime>,
+) -> crate::Result<(String, String, String)> {
     let id_json = serde_json::to_string(id)?;
-    let expiry_json = serde_json::to_string(&session.expiry())?;
+    let expiry_json = serde_json::to_string(&expiry)?;
     let expected_prefix = format!("{{\"id\":{id_json},\"expiry\":");
     let new_prefix = format!("{expected_prefix}{expiry_json}");
     Ok((expected_prefix, new_prefix, expiry_json))
@@ -215,11 +218,10 @@ macro_rules! impl_sqlx_session_store {
             }
 
             async fn store_session(&self, session: Session) -> crate::Result<Option<String>> {
-                let id = session.id().to_string();
-                let (json, revision) = session.serialize_json()?;
+                let captured = session.serialize_json()?;
                 if let Some(max_bytes) = $max_json_bytes {
                     anyhow::ensure!(
-                        json.len() <= max_bytes,
+                        captured.json.len() <= max_bytes,
                         "serialized MySQL session exceeds the TEXT limit of {max_bytes} bytes"
                     );
                 }
@@ -227,7 +229,10 @@ macro_rules! impl_sqlx_session_store {
                 // write, so it must not consume a fresh session's insert authority.
                 let attempt = session.persistence_attempt()?;
                 let origin = attempt.origin.clone();
-                let expires = expiry_unix(&session);
+                let id = captured.id;
+                let json = captured.json;
+                let revision = captured.revision;
+                let expires = expiry_unix(captured.expiry);
                 let write = session.begin_backend_write(&origin, true).await?;
                 if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                     let mut tx = self.pool.begin().await?;
@@ -278,14 +283,14 @@ macro_rules! impl_sqlx_session_store {
             }
 
             async fn touch_session(&self, session: Session) -> crate::Result<Option<String>> {
-                if session.persistence_origin()?.as_deref() != Some(session.id()) {
+                let Some(touch) = session.prepare_touch()? else {
                     return self.store_session(session).await;
-                }
-                let id = session.id().to_string();
-                let attempt = session.persistence_attempt()?;
-                let origin = attempt.origin;
-                let expires = expiry_unix(&session);
-                let (expected_prefix, new_prefix, expiry_json) = touch_prefix_args(&id, &session)?;
+                };
+                let id = touch.id;
+                let origin = touch.origin;
+                let expires = expiry_unix(touch.expiry);
+                let (expected_prefix, new_prefix, expiry_json) =
+                    touch_prefix_args(&id, touch.expiry)?;
                 let write = session.begin_backend_write(&origin, true).await?;
                 let updated = impl_sqlx_session_store!(
                     @exec_touch $touch_mode,

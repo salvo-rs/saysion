@@ -167,21 +167,22 @@ impl SessionStore for MongoDbStore {
     }
 
     async fn store_session(&self, session: Session) -> Result<Option<String>> {
-        let id = session.id().to_string();
-        tracing::debug!("storing session by id `{}`", id);
         let attempt = session.persistence_attempt()?;
         let origin = attempt.origin.clone();
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
-        let (json, revision) = session.serialize_json()?;
-        let expires_at = session.expiry().map(expiry_datetime);
+        let captured = session.serialize_json()?;
+        let id = captured.id;
+        tracing::debug!("storing session by id `{}`", id);
+        let expires_at = captured.expiry.as_ref().map(expiry_datetime);
         let doc_value = SessionDoc {
             id: id.clone(),
             expires_at,
-            session: json,
+            session: captured.json,
             touched: None,
         };
+        let revision = captured.revision;
         let mut write = session.begin_backend_write(&origin, true).await?;
         if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != id) {
             // Standalone MongoDB has no multi-document transactions. Revoke
@@ -221,16 +222,15 @@ impl SessionStore for MongoDbStore {
     }
 
     async fn touch_session(&self, session: Session) -> Result<Option<String>> {
-        if session.persistence_origin()?.as_deref() != Some(session.id()) {
+        let Some(touch) = session.prepare_touch()? else {
             return self.store_session(session).await;
-        }
-        let id = session.id().to_string();
+        };
+        let id = touch.id;
         tracing::debug!("touching session by id `{}`", id);
-        let attempt = session.persistence_attempt()?;
-        let origin = attempt.origin;
-        let expires_at = session.expiry().map(expiry_datetime);
+        let origin = touch.origin;
+        let expires_at = touch.expiry.as_ref().map(expiry_datetime);
         let touched = mongodb::bson::to_bson(&TouchedExpiry {
-            expiry: session.expiry().copied(),
+            expiry: touch.expiry,
         })?;
         let mut write = session.begin_backend_write(&origin, true).await?;
         let result = self
