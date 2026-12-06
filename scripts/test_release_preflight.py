@@ -43,9 +43,9 @@ class RegistryPreflightTests(unittest.TestCase):
 class InstallationGuideTests(unittest.TestCase):
     def test_release_guides_use_the_registry_version(self):
         package = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]
-        self.assertEqual(package["version"], "0.4.2")
+        self.assertEqual(package["version"], "0.5.0")
         self.assertEqual(package["rust-version"], "1.95")
-        for guide in ("README.md", "docs/en/stores.md", "docs/zh/stores.md", "docs/migration-0.4.md"):
+        for guide in ("README.md", "docs/en/stores.md", "docs/zh/stores.md", "docs/migration-0.5.md"):
             with self.subTest(guide=guide):
                 text = (ROOT / guide).read_text(encoding="utf-8")
                 self.assertNotIn("unreleased", text.lower())

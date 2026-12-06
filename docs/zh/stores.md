@@ -1,21 +1,21 @@
 # Saysion 会话存储
 
-> 本指南适用于 **saysion 0.4.2**，要求 **Rust 1.95 或更新版本**。
+> 本指南适用于 **saysion 0.5.0**，要求 **Rust 1.95 或更新版本**。
 > 请使用下面的 crates.io 依赖。
-> 变更和迁移说明见 [迁移指南](../migration-0.4.md)。
+> 变更和迁移说明见 [迁移指南](../migration-0.5.md)。
 
 Saysion 提供多种可插拔的会话存储后端,大多数通过 cargo feature
 启用,你只会拉取实际用到的依赖。
 
-仍依赖 saysion 0.2 的 Salvo 中间件不能直接接收 0.4 的存储类型。
-请先按[中间件兼容矩阵](../migration-0.4.md#salvo-middleware-compatibility)
-协调中间件和应用的依赖版本与来源，避免同时引入不兼容的 trait。
+中间件和应用必须使用相同版本与来源的 saysion。升级自定义存储前，
+请先阅读 [0.5 迁移指南](../migration-0.5.md)。
 
 | 存储                | Feature 标志     | 后端             |
 |---------------------|------------------|------------------|
 | `MemoryStore`       | *(始终可用)*     | 进程内内存       |
 | `CookieStore`       | *(始终可用)*     | 客户端 Cookie    |
-| `SignedCookieStore` | *(始终可用)*     | HMAC 认证的客户端 Cookie |
+| `SignedCookieStore` | `signed-cookie`（默认）     | HMAC 认证的客户端 Cookie |
+| `EncryptedCookieStore` | `encrypted-cookie` | AEAD 加密的客户端 Cookie |
 | `RedisStore`        | `redis`          | Redis            |
 | `MongoDbStore`      | `mongodb`        | MongoDB          |
 | `SqlxPostgresStore` | `sqlx-postgres`  | PostgreSQL       |
@@ -75,7 +75,7 @@ async fn main() -> saysion::Result {
 
 ```toml
 [dependencies]
-saysion = { version = "0.4", features = ["redis"] }
+saysion = { version = "0.5", features = ["redis"] }
 ```
 
 ```rust
@@ -118,7 +118,7 @@ async fn main() -> saysion::Result {
 
 ```toml
 [dependencies]
-saysion = { version = "0.4", features = ["mongodb"] }
+saysion = { version = "0.5", features = ["mongodb"] }
 ```
 
 ```rust
@@ -157,7 +157,7 @@ MongoDB 会自动清理过期会话。
 
 ```toml
 [dependencies]
-saysion = { version = "0.4", features = ["sqlx-postgres"] }
+saysion = { version = "0.5", features = ["sqlx-postgres"] }
 # 或者 "sqlx-sqlite", "sqlx-mysql"
 ```
 
