@@ -100,12 +100,4 @@ pub use sqlx_store::SqlxSqliteStore;
 #[doc(hidden)]
 #[deprecated(note = "depend on `base64` directly instead of `saysion::base64`")]
 pub use base64;
-#[cfg(feature = "signed-cookie")]
-#[doc(hidden)]
-#[deprecated(note = "depend on `hmac` directly instead of `saysion::hmac`")]
-pub use hmac;
-#[cfg(feature = "signed-cookie")]
-#[doc(hidden)]
-#[deprecated(note = "depend on `sha2` directly instead of `saysion::sha2`")]
-pub use sha2;
 pub use time;

@@ -12,8 +12,8 @@ import subprocess
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-SALVO_REV = "9eacc0f8a5de8de23a151ebdedd3a7c6243eb644"
-SOURCE_SHA256 = "2317418b0ced75ab60c2b54a47c928905ac5d65b58387a1f02c5b808a2b370a7"
+SALVO_REV = "4a576bb9d56e5ef6af6fa0d8b678b18649569c1f"
+SOURCE_SHA256 = "ac877d4184a9ecc98425215b84f798e0a172fa73716b38692ed7791dcb8569da"
 
 
 def cargo_metadata(manifest, *, no_deps=False):
