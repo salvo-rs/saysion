@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.5.0 — 2026-12-06
+
+### Breaking changes
+
+- `SessionStore` uses native `impl Future + Send` methods. Remove
+  `#[async_trait]` from implementations; use `DynSessionStore` for boxed or
+  shared trait objects.
+- `SessionError` replaces `anyhow::Error`. Use `is_conflict()` and
+  `is_invalid_token()` for lifecycle/token errors, and `SessionError::backend`
+  to wrap custom backend errors. Depend directly on base64, hmac, and sha2;
+  their deprecated re-exports have been removed.
+- Request-local `Session` clones now share identity, expiry, principal, and
+  change tracking. JSON writes use version 2 with raw embedded values while
+  retaining reads of version 1. Public binary serialization adds an optional
+  principal field; built-in cookie codecs still read legacy three-field cookies.
+- `SignedCookieStore` is gated by the default `signed-cookie` feature.
+  `CookieStore` now defaults to a 3,800-byte encoded-value limit.
+
+### Added and corrected
+
+- `touch_session` renews existing database/cache sessions without overwriting
+  concurrently updated data. Fresh or rotated sessions fall back to full saves.
+- Principal bindings and `PrincipalSessionStore` support account-wide session
+  revocation across built-in server-side stores. SQL stores migrate principal
+  indexes; PostgreSQL coordinates revocation with in-flight identity rotations.
+- Add `EncryptedCookieStore`, store capability flags, synchronous
+  `ClientSessionCodec`, `ExpiredSessionStore`, and `SqlxSqliteStore::connect_wal`.
+- MemoryStore uses 64 shards and lazy session allocation. Raw JSON values and
+  shared snapshot maps reduce copying and double escaping.
+- Improve cookie validation, MongoDB expiry filtering, Redis expired-write
+  handling, and SQL migration coordination.
+
+See the [0.5 migration guide](docs/migration-0.5.md).
+
 ## 0.4.2 — 2026-12-02
 
 - SQL stores use SQLx 0.9.1. Applications passing a pool to `new` must use
