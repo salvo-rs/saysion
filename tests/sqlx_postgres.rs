@@ -125,6 +125,167 @@ async fn pg_destroy_and_clear() {
     store.finish().await;
 }
 
+async fn wait_for_pg_lock(pool: &sqlx::PgPool, pid: i32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT COALESCE(wait_event_type = 'Lock', false) FROM pg_stat_activity WHERE pid = $1",
+            )
+            .bind(pid)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("backend must reach the controlled lock wait");
+}
+
+async fn assert_pg_principal_revocation_races_rotation(rotation_first: bool) {
+    let store = fresh_store().await;
+    let mut alice = Session::new();
+    alice.set_principal("alice");
+    let old_cookie = store.store_session(alice).await.unwrap().unwrap();
+    let mut rotating = store
+        .load_session(old_cookie.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    rotating.regenerate();
+    let mut bob = Session::new();
+    bob.set_principal("bob");
+    let bob_cookie = store.store_session(bob).await.unwrap().unwrap();
+
+    // An AFTER DELETE trigger holds the first operation after it has removed
+    // Alice's source row, but before its transaction can commit. Observe actual
+    // server lock waits instead of using sleeps to guess the interleaving.
+    let lock_key = rand::random::<i64>();
+    let function = format!("{}_gate", store.table);
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock({lock_key}); RETURN OLD; END $$"
+    )))
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE TRIGGER revocation_gate AFTER DELETE ON {} \
+         FOR EACH ROW EXECUTE FUNCTION {function}()",
+        store.table
+    )))
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    let mut gate = store.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_key)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+
+    // Independent pools guarantee these are separate database sessions and
+    // exercise coordination between stores, including differently quoted names
+    // for the same table.
+    let rotation_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url())
+        .await
+        .unwrap();
+    let revocation_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url())
+        .await
+        .unwrap();
+    let rotation_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&rotation_pool)
+        .await
+        .unwrap();
+    let revocation_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&revocation_pool)
+        .await
+        .unwrap();
+    let rotation_store = SqlxPostgresStore::new(rotation_pool.clone())
+        .with_table(AssertSqlSafe(store.table.as_str()));
+    let revocation_store = SqlxPostgresStore::new(revocation_pool.clone())
+        .with_table(AssertSqlSafe(format!("\"{}\"", store.table)));
+    let rotate = async move { rotation_store.store_session(rotating).await };
+    let revoke = async move { revocation_store.destroy_principal("alice").await };
+    let (rotation_task, revocation_task) = if rotation_first {
+        let rotation_task = tokio::spawn(rotate);
+        wait_for_pg_lock(&store.pool, rotation_pid).await;
+        let revocation_task = tokio::spawn(revoke);
+        wait_for_pg_lock(&store.pool, revocation_pid).await;
+        (rotation_task, revocation_task)
+    } else {
+        let revocation_task = tokio::spawn(revoke);
+        wait_for_pg_lock(&store.pool, revocation_pid).await;
+        let rotation_task = tokio::spawn(rotate);
+        wait_for_pg_lock(&store.pool, rotation_pid).await;
+        (rotation_task, revocation_task)
+    };
+    // Ordinary reads remain available while revocation waits for a writer.
+    assert!(
+        store
+            .load_session(bob_cookie.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    gate.commit().await.unwrap();
+    let (rotation, revocation) = tokio::time::timeout(Duration::from_secs(10), async {
+        (rotation_task.await.unwrap(), revocation_task.await.unwrap())
+    })
+    .await
+    .expect("rotation and revocation must finish without deadlock");
+    let old_revoked = store.load_session(old_cookie).await.unwrap().is_none();
+    let replacement_revoked = match &rotation {
+        Ok(Some(cookie)) => store.load_session(cookie.clone()).await.unwrap().is_none(),
+        _ => true,
+    };
+    let bob_survives = store.load_session(bob_cookie).await.unwrap().is_some();
+    let remaining = store.count().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("DROP FUNCTION {function}() CASCADE")))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    rotation_pool.close().await;
+    revocation_pool.close().await;
+    store.finish().await;
+
+    assert_eq!(revocation.unwrap(), 1);
+    if rotation_first {
+        assert!(rotation.unwrap().is_some());
+    } else {
+        assert!(matches!(rotation, Err(saysion::SessionError::Conflict(_))));
+    }
+    assert!(old_revoked, "the original cookie must be revoked");
+    assert!(
+        replacement_revoked,
+        "the rotated cookie must also be revoked"
+    );
+    assert!(
+        bob_survives,
+        "revocation must leave other principals intact"
+    );
+    assert_eq!(remaining, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; exercised by the backend CI job"]
+async fn pg_principal_revocation_waits_for_in_flight_rotation() {
+    assert_pg_principal_revocation_races_rotation(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; exercised by the backend CI job"]
+async fn pg_principal_revocation_blocks_later_rotation() {
+    assert_pg_principal_revocation_races_rotation(false).await;
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL; exercised by the backend CI job"]
 async fn pg_concurrent_first_migrations_create_one_usable_table() {

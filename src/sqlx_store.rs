@@ -135,7 +135,8 @@ macro_rules! impl_sqlx_session_store {
         name: $Store:ident,
         pool: $Pool:ty,
         max_json_bytes: $max_json_bytes:expr,
-        touch_mode: $touch_mode:ident
+        touch_mode: $touch_mode:ident,
+        revocation_mode: $revocation_mode:ident
     ) => {
         #[doc = $store_doc]
         #[derive(Clone)]
@@ -210,12 +211,12 @@ macro_rules! impl_sqlx_session_store {
 
             /// Delete all sessions bound to `principal`, returning the number of
             /// rows removed.
+            ///
+            /// On PostgreSQL, this briefly blocks writes to the session table
+            /// so in-flight identity rotations cannot escape revocation.
+            /// Ordinary reads remain available.
             pub async fn destroy_principal(&self, principal: &str) -> crate::Result<u64> {
-                Ok(sqlx::query(AssertSqlSafe(self.sql.delete_by_principal.as_str()))
-                    .bind(principal)
-                    .execute(&self.pool)
-                    .await?
-                    .rows_affected())
+                impl_sqlx_session_store!(@revoke $revocation_mode, self, principal)
             }
         }
 
@@ -361,6 +362,36 @@ macro_rules! impl_sqlx_session_store {
             }
         }
     };
+    (@revoke postgres, $self:ident, $principal:ident) => {{
+        let mut tx = $self.pool.begin().await?;
+        // A DELETE at READ COMMITTED can wait for a rotation's source row,
+        // then miss its replacement because the statement snapshot predates
+        // that transaction's commit. Wait for writers before taking DELETE's
+        // snapshot and exclude new writers until it commits. This lock also
+        // coordinates independent stores and aliases of the same relation.
+        // SHARE ROW EXCLUSIVE is self-exclusive, avoiding lock-upgrade
+        // deadlocks between simultaneous revocations. It permits normal reads.
+        sqlx::query(AssertSqlSafe(format!(
+            "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
+            $self.sql.table
+        )))
+        .execute(&mut *tx)
+        .await?;
+        let removed = sqlx::query(AssertSqlSafe($self.sql.delete_by_principal.as_str()))
+            .bind($principal)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(removed)
+    }};
+    (@revoke direct, $self:ident, $principal:ident) => {
+        Ok(sqlx::query(AssertSqlSafe($self.sql.delete_by_principal.as_str()))
+            .bind($principal)
+            .execute(&$self.pool)
+            .await?
+            .rows_affected())
+    };
     (
         @exec_touch indexed,
         $self:ident,
@@ -455,7 +486,8 @@ mod pg {
         name: SqlxPostgresStore,
         pool: PgPool,
         max_json_bytes: Option::<usize>::None,
-        touch_mode: indexed
+        touch_mode: indexed,
+        revocation_mode: postgres
     );
 
     impl SqlxPostgresStore {
@@ -873,7 +905,8 @@ mod sqlite {
         name: SqlxSqliteStore,
         pool: SqlitePool,
         max_json_bytes: Option::<usize>::None,
-        touch_mode: indexed
+        touch_mode: indexed,
+        revocation_mode: direct
     );
 
     impl SqlxSqliteStore {
@@ -1164,7 +1197,8 @@ mod mysql {
         name: SqlxMySqlStore,
         pool: MySqlPool,
         max_json_bytes: Some(MAX_SESSION_JSON_BYTES),
-        touch_mode: positional_mysql
+        touch_mode: positional_mysql,
+        revocation_mode: direct
     );
 
     impl SqlxMySqlStore {
