@@ -134,7 +134,6 @@ struct SessionData {
 #[derive(Debug, Clone)]
 struct CapturedWrite {
     target_id: String,
-    target_principal: Option<String>,
     rotation_from: Option<String>,
     cookie_generation: u64,
     cookie: OutgoingCookie,
@@ -149,7 +148,6 @@ struct CapturedWrite {
 pub(crate) struct SessionShared {
     data: RwLock<SessionData>,
     persisted_id: RwLock<Option<String>>,
-    persisted_principal: RwLock<Option<String>>,
     // `(cookie_value, id)` generated lazily at most once for a fresh lineage.
     initial_identity: OnceLock<(String, String)>,
     id_chain: AppendChain<String>,
@@ -516,8 +514,6 @@ pub(crate) struct SerializedJson {
     pub(crate) id: String,
     pub(crate) expiry: Option<DateTime>,
     pub(crate) principal: Option<String>,
-    #[cfg(feature = "redis")]
-    pub(crate) previous_principal: Option<String>,
     pub(crate) json: String,
     pub(crate) revision: SaveRevision,
 }
@@ -666,7 +662,6 @@ impl Session {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(CapturedWrite {
             target_id: target_id.to_owned(),
-            target_principal: data.principal.clone(),
             rotation_from: data.rotation_from.clone(),
             cookie_generation: data.cookie_generation,
             cookie: data.cookie.clone(),
@@ -688,7 +683,6 @@ impl Session {
             .unwrap_or_else(|error| error.into_inner());
         *slot = Some(CapturedWrite {
             target_id: shared.current_id().to_owned(),
-            target_principal: data.principal.clone(),
             rotation_from: data.rotation_from.clone(),
             cookie_generation: data.cookie_generation,
             cookie: data.cookie.clone(),
@@ -816,19 +810,10 @@ impl Session {
                 json,
             ))
         })?;
-        #[cfg(feature = "redis")]
-        let previous_principal = self
-            .shared()
-            .persisted_principal
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
         Ok(SerializedJson {
             id,
             expiry,
             principal,
-            #[cfg(feature = "redis")]
-            previous_principal,
             json,
             revision,
         })
@@ -947,13 +932,9 @@ impl Session {
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let (target_id, target_principal, captured_rotation_from) = match captured {
-            Some(c) => (c.target_id, c.target_principal, c.rotation_from),
-            None => (
-                shared.current_id().to_owned(),
-                data.principal.clone(),
-                data.rotation_from.clone(),
-            ),
+        let (target_id, captured_rotation_from) = match captured {
+            Some(c) => (c.target_id, c.rotation_from),
+            None => (shared.current_id().to_owned(), data.rotation_from.clone()),
         };
         let mut origin = shared
             .persisted_id
@@ -962,15 +943,6 @@ impl Session {
         // Never let a late update completion roll back a rotated identity.
         if origin.is_none() || captured_rotation_from.as_deref() == origin.as_deref() {
             *origin = Some(target_id.clone());
-            *shared
-                .persisted_principal
-                .write()
-                .unwrap_or_else(|error| error.into_inner()) = target_principal;
-        } else if origin.as_deref() == Some(target_id.as_str()) {
-            *shared
-                .persisted_principal
-                .write()
-                .unwrap_or_else(|error| error.into_inner()) = target_principal;
         }
         // If a sibling clone rotated while this write was in flight, record
         // this confirmed target as the pending rotation's persisted origin.
@@ -1151,7 +1123,6 @@ impl Session {
                     data.persisted_revision = data.revision;
                     data.uncertain_save = false;
                     data.overlapping_saves = false;
-                    let persisted_principal = data.principal.clone();
                     unique.id_chain.clear();
                     unique.id_chain.push(expected.clone());
                     unique.expiry_chain.clear();
@@ -1162,10 +1133,6 @@ impl Session {
                         .persisted_id
                         .get_mut()
                         .unwrap_or_else(|error| error.into_inner()) = Some(expected.clone());
-                    *unique
-                        .persisted_principal
-                        .get_mut()
-                        .unwrap_or_else(|error| error.into_inner()) = persisted_principal;
                     *unique.creation_claimed.get_mut() = false;
                     *unique.destroy.get_mut() = false;
                     unique.lifecycle = crate::session_lifecycle::Lifecycle::default();
@@ -1184,13 +1151,12 @@ impl Session {
                     Arc::new(SessionShared {
                         data: RwLock::new(SessionData {
                             values,
-                            principal: principal.clone(),
+                            principal,
                             ..SessionData::default()
                         }),
                         id_chain,
                         expiry_chain,
                         persisted_id: RwLock::new(Some(expected.clone())),
-                        persisted_principal: RwLock::new(principal),
                         ..SessionShared::default()
                     })
                 }
@@ -1210,7 +1176,6 @@ impl Session {
                     id_chain,
                     expiry_chain,
                     persisted_id: RwLock::new(Some(expected.clone())),
-                    persisted_principal: RwLock::new(current_principal.clone()),
                     ..SessionShared::default()
                 })
             }
@@ -1675,17 +1640,6 @@ impl Session {
             data.cookie_generation = data.cookie_generation.wrapping_add(1);
             data.revision = data.revision.wrapping_add(1);
         }
-    }
-
-    #[cfg(feature = "redis")]
-    pub(crate) fn persisted_principal(&self) -> Option<String> {
-        self.shared.get().and_then(|shared| {
-            shared
-                .persisted_principal
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone()
-        })
     }
 
     /// Returns the optional application principal (such as a user or account

@@ -506,12 +506,18 @@ impl MemoryStore {
 
     /// Remove all sessions bound to `principal`, returning the number removed.
     pub async fn destroy_principal(&self, principal: &str) -> Result<u64> {
-        let mut removed = 0_u64;
+        // Lock all shards in ascending index order (matching cross-shard
+        // rotations in `store_session`) so a concurrent rotation cannot move a
+        // session from an unvisited shard into an already-visited shard.
+        let mut guards = Vec::with_capacity(self.inner.shards.len());
         for slot in &self.inner.shards {
-            let mut shard = slot.lock.write().await;
+            guards.push(slot.lock.write().await);
+        }
+        let mut removed = 0_u64;
+        for (slot, shard) in self.inner.shards.iter().zip(guards.iter_mut()) {
             let count = shard.destroy_principal(principal);
             if count > 0 {
-                slot.sync_earliest(&shard);
+                slot.sync_earliest(shard);
                 removed += count;
             }
         }
