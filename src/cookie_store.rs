@@ -65,7 +65,12 @@ impl CookieStore {
                         )
                     }
                 })?;
-            let (session, rest) = postcard::take_from_bytes::<Session>(&decoded[..len])?;
+            let (session, rest) =
+                postcard::take_from_bytes::<Session>(&decoded[..len]).map_err(|error| {
+                    SessionError::invalid_token(format!(
+                        "malformed cookie session payload: {error}"
+                    ))
+                })?;
             if !rest.is_empty() {
                 return Err(SessionError::invalid_token(
                     "trailing bytes in cookie session payload",
@@ -74,7 +79,12 @@ impl CookieStore {
             Ok(session.validate())
         } else {
             let serialized = BASE64_STANDARD.decode(cookie_value)?;
-            let (session, rest) = postcard::take_from_bytes::<Session>(&serialized)?;
+            let (session, rest) =
+                postcard::take_from_bytes::<Session>(&serialized).map_err(|error| {
+                    SessionError::invalid_token(format!(
+                        "malformed cookie session payload: {error}"
+                    ))
+                })?;
             if !rest.is_empty() {
                 return Err(SessionError::invalid_token(
                     "trailing bytes in cookie session payload",

@@ -65,6 +65,16 @@ async fn structured_session_error_variants_and_downcasting() -> saysion::Result 
     assert!(err.is_invalid_token());
     assert!(matches!(err, SessionError::Base64(_)));
 
+    // Malformed Postcard payload (empty or truncated valid Base64) in CookieStore
+    for malformed in [String::new(), "AA==".to_owned()] {
+        let err = CookieStore::new()
+            .load_session(malformed)
+            .await
+            .unwrap_err();
+        assert!(err.is_invalid_token());
+        assert!(matches!(err, SessionError::InvalidToken(_)));
+    }
+
     // InvalidInput
     let err = MemoryStore::new().cleanup_batch(0).await.unwrap_err();
     assert!(matches!(err, SessionError::InvalidInput(_)));
