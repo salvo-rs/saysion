@@ -7,7 +7,7 @@ use mongodb::options::{IndexOptions, ReadPreference};
 use mongodb::{Client, Collection, IndexModel};
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, Session, SessionStore, async_trait};
+use crate::{Result, Session, SessionStore};
 
 const DEFAULT_COLLECTION: &str = "saysion_sessions";
 
@@ -149,7 +149,6 @@ impl MongoDbStore {
     }
 }
 
-#[async_trait]
 impl SessionStore for MongoDbStore {
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie_value)?;

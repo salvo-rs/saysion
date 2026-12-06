@@ -8,7 +8,7 @@ use chacha20poly1305::{
 };
 use rand::RngCore;
 
-use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities, async_trait};
+use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities};
 
 const PREFIX: &str = "e1.";
 const DOMAIN: &[u8] = b"saysion:encrypted-cookie:v1:";
@@ -218,7 +218,6 @@ impl ClientSessionCodec for EncryptedCookieStore {
     }
 }
 
-#[async_trait]
 impl SessionStore for EncryptedCookieStore {
     fn capabilities(&self) -> StoreCapabilities {
         StoreCapabilities::CLIENT_SIDE

@@ -1,4 +1,8 @@
-use crate::{Result, Session, async_trait};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use crate::{Result, Session};
 
 /// A persisted session was removed, replaced, or concurrently rotated.
 ///
@@ -94,7 +98,6 @@ pub trait ClientSessionCodec {
 /// and save while the physical record remains; a backend that has removed it
 /// rejects the update. This is not a backend-independent absolute-lifetime
 /// guarantee. Applications needing one must track a separate maximum lifetime.
-#[async_trait]
 pub trait SessionStore {
     /// Returns the operational capabilities of this store.
     ///
@@ -109,7 +112,10 @@ pub trait SessionStore {
     /// The input is expected to be the value of an identifying
     /// cookie. This will then be parsed by the session middleware
     /// into a session if possible
-    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>>;
+    fn load_session(
+        &self,
+        cookie_value: String,
+    ) -> impl Future<Output = Result<Option<Session>>> + Send;
 
     /// Store a session on the storage backend.
     ///
@@ -120,7 +126,10 @@ pub trait SessionStore {
     /// update existing records for loaded sessions. A removed or superseded
     /// record returns [`SessionConflict`]; discard it instead of recreating its
     /// authentication data. Client-side stores have no revocation state.
-    async fn store_session(&self, session: Session) -> Result<Option<String>>;
+    fn store_session(
+        &self,
+        session: Session,
+    ) -> impl Future<Output = Result<Option<String>>> + Send;
 
     /// Renews the persisted expiry metadata of an existing session without
     /// overwriting its stored `data` map when supported by the backend.
@@ -136,13 +145,146 @@ pub trait SessionStore {
     /// Fresh or rotated sessions automatically fall back to [`Self::store_session`].
     /// A removed or superseded record returns [`SessionConflict`]. Unsaved `data`
     /// mutations are neither written nor acknowledged by metadata-only touches.
-    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
-        self.store_session(session).await
+    fn touch_session(
+        &self,
+        session: Session,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        self.store_session(session)
     }
 
     /// Remove a session from the session store
-    async fn destroy_session(&self, session: Session) -> Result;
+    fn destroy_session(&self, session: Session) -> impl Future<Output = Result> + Send;
 
     /// Empties the entire store, destroying all sessions
-    async fn clear_store(&self) -> Result;
+    fn clear_store(&self) -> impl Future<Output = Result> + Send;
+}
+
+/// Object-safe dynamic-dispatch adapter for [`SessionStore`].
+///
+/// [`SessionStore`] uses native `impl Future + Send` methods to avoid per-call
+/// heap allocations in generic callers. When type erasure is required (such as
+/// `Arc<dyn DynSessionStore>` or `Box<dyn DynSessionStore>`), use this trait;
+/// every `T: SessionStore + Send + Sync` implements it automatically, and both
+/// `Box<dyn DynSessionStore>` and `Arc<dyn DynSessionStore>` implement
+/// [`SessionStore`].
+pub trait DynSessionStore: Send + Sync {
+    /// Returns the operational capabilities of this store.
+    fn capabilities(&self) -> StoreCapabilities;
+
+    /// Get a session from the storage backend.
+    fn load_session(
+        &self,
+        cookie_value: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Session>>> + Send + '_>>;
+
+    /// Store a session on the storage backend.
+    fn store_session(
+        &self,
+        session: Session,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + '_>>;
+
+    /// Renews the persisted expiry metadata of an existing session.
+    fn touch_session(
+        &self,
+        session: Session,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + '_>>;
+
+    /// Remove a session from the session store.
+    fn destroy_session(
+        &self,
+        session: Session,
+    ) -> Pin<Box<dyn Future<Output = Result> + Send + '_>>;
+
+    /// Empties the entire store, destroying all sessions.
+    fn clear_store(&self) -> Pin<Box<dyn Future<Output = Result> + Send + '_>>;
+}
+
+impl<T: SessionStore + Send + Sync> DynSessionStore for T {
+    fn capabilities(&self) -> StoreCapabilities {
+        SessionStore::capabilities(self)
+    }
+
+    fn load_session(
+        &self,
+        cookie_value: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Session>>> + Send + '_>> {
+        Box::pin(SessionStore::load_session(self, cookie_value))
+    }
+
+    fn store_session(
+        &self,
+        session: Session,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + '_>> {
+        Box::pin(SessionStore::store_session(self, session))
+    }
+
+    fn touch_session(
+        &self,
+        session: Session,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + '_>> {
+        Box::pin(SessionStore::touch_session(self, session))
+    }
+
+    fn destroy_session(
+        &self,
+        session: Session,
+    ) -> Pin<Box<dyn Future<Output = Result> + Send + '_>> {
+        Box::pin(SessionStore::destroy_session(self, session))
+    }
+
+    fn clear_store(&self) -> Pin<Box<dyn Future<Output = Result> + Send + '_>> {
+        Box::pin(SessionStore::clear_store(self))
+    }
+}
+
+impl SessionStore for Box<dyn DynSessionStore> {
+    fn capabilities(&self) -> StoreCapabilities {
+        (**self).capabilities()
+    }
+
+    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+        (**self).load_session(cookie_value).await
+    }
+
+    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+        (**self).store_session(session).await
+    }
+
+    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+        (**self).touch_session(session).await
+    }
+
+    async fn destroy_session(&self, session: Session) -> Result {
+        (**self).destroy_session(session).await
+    }
+
+    async fn clear_store(&self) -> Result {
+        (**self).clear_store().await
+    }
+}
+
+impl SessionStore for Arc<dyn DynSessionStore> {
+    fn capabilities(&self) -> StoreCapabilities {
+        (**self).capabilities()
+    }
+
+    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+        (**self).load_session(cookie_value).await
+    }
+
+    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+        (**self).store_session(session).await
+    }
+
+    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+        (**self).touch_session(session).await
+    }
+
+    async fn destroy_session(&self, session: Session) -> Result {
+        (**self).destroy_session(session).await
+    }
+
+    async fn clear_store(&self) -> Result {
+        (**self).clear_store().await
+    }
 }

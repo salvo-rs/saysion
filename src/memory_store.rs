@@ -8,7 +8,7 @@ use std::{
 
 use async_lock::RwLock;
 
-use crate::{Result, Session, SessionStore, async_trait};
+use crate::{Result, Session, SessionStore};
 
 const SHARD_COUNT: usize = 64;
 const CLEANUP_BATCH_SIZE: usize = 256;
@@ -160,7 +160,6 @@ impl std::fmt::Debug for MemoryStore {
     }
 }
 
-#[async_trait]
 impl SessionStore for MemoryStore {
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie_value)?;

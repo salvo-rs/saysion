@@ -17,7 +17,6 @@ authors = [
 ]
 
 [dependencies]
-async-trait = "0.1"
 rand = "0.9"
 base64 = "0.22"
 sha2 = { version = "0.10", optional = true }
