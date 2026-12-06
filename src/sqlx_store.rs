@@ -119,6 +119,254 @@ fn map_insert_error(error: sqlx::Error) -> crate::Error {
     }
 }
 
+macro_rules! impl_sqlx_session_store {
+    (
+        store_doc: $store_doc:literal,
+        name: $Store:ident,
+        pool: $Pool:ty,
+        max_json_bytes: $max_json_bytes:expr,
+        touch_mode: $touch_mode:ident
+    ) => {
+        #[doc = $store_doc]
+        #[derive(Clone)]
+        pub struct $Store {
+            pool: $Pool,
+            sql: Arc<PrebuiltSql>,
+        }
+
+        impl std::fmt::Debug for $Store {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($Store))
+                    .field("pool", &self.pool)
+                    .field("table", &self.sql.table)
+                    .finish()
+            }
+        }
+
+        impl $Store {
+            /// Create a store from an existing connection pool.
+            pub fn new(pool: $Pool) -> Self {
+                Self {
+                    pool,
+                    sql: build_sql("saysion_sessions".to_string()),
+                }
+            }
+
+            /// Connect using a database connection URL.
+            pub async fn from_url(url: &str) -> crate::Result<Self> {
+                Ok(Self::new(<$Pool>::connect(url).await?))
+            }
+
+            /// Set a trusted SQL table identifier, optionally schema-qualified.
+            ///
+            /// String literals work directly. For a name from trusted application
+            /// configuration, use [`sqlx::AssertSqlSafe`] after validating it.
+            pub fn with_table(mut self, table: impl SqlSafeStr) -> Self {
+                self.sql = build_sql(table.into_sql_str().as_str().to_owned());
+                self
+            }
+
+            /// Delete at most 1,000 expired rows in one bounded batch.
+            ///
+            /// Call periodically, or use [`Self::cleanup_batch`] for a different
+            /// batch size and the number of removed rows. Rows in the current
+            /// second are retained until their exact expiry is certainly past.
+            pub async fn cleanup(&self) -> crate::Result {
+                self.cleanup_batch(DEFAULT_CLEANUP_BATCH_SIZE).await?;
+                Ok(())
+            }
+
+            /// Delete one batch of expired rows, returning the number removed.
+            ///
+            /// `limit` must be between 1 and 10,000. Each call performs a single
+            /// delete statement; callers control scheduling of subsequent batches.
+            pub async fn cleanup_batch(&self, limit: u32) -> crate::Result<u64> {
+                let limit = cleanup_limit(limit)?;
+                Ok(sqlx::query(AssertSqlSafe(self.sql.cleanup.as_str()))
+                    .bind(now_unix())
+                    .bind(limit)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected())
+            }
+
+            /// Returns the number of stored sessions.
+            pub async fn count(&self) -> crate::Result<i64> {
+                let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(self.sql.count.as_str()))
+                    .fetch_one(&self.pool)
+                    .await?;
+                Ok(n)
+            }
+        }
+
+        #[crate::async_trait]
+        impl crate::SessionStore for $Store {
+            async fn load_session(&self, cookie_value: String) -> crate::Result<Option<Session>> {
+                let id = Session::id_from_cookie_value(&cookie_value)?;
+                let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(self.sql.load.as_str()))
+                    .bind(&id)
+                    .bind(now_unix())
+                    .fetch_optional(&self.pool)
+                    .await?;
+                match row {
+                    Some((session,)) => parse_session(&session, &cookie_value),
+                    None => Ok(None),
+                }
+            }
+
+            async fn store_session(&self, session: Session) -> crate::Result<Option<String>> {
+                let id = session.id().to_string();
+                let (json, revision) = session.serialize_json()?;
+                if let Some(max_bytes) = $max_json_bytes {
+                    anyhow::ensure!(
+                        json.len() <= max_bytes,
+                        "serialized MySQL session exceeds the TEXT limit of {max_bytes} bytes"
+                    );
+                }
+                // Any local size rejection above has not attempted a backend
+                // write, so it must not consume a fresh session's insert authority.
+                let attempt = session.persistence_attempt()?;
+                let origin = attempt.origin.clone();
+                let expires = expiry_unix(&session);
+                let write = session.begin_backend_write(&origin, true).await?;
+                if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
+                    let mut tx = self.pool.begin().await?;
+                    let removed = sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
+                        .bind(origin)
+                        .execute(&mut *tx)
+                        .await?;
+                    if removed.rows_affected() != 1 {
+                        return Err(crate::SessionConflict.into());
+                    }
+                    sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
+                        .bind(&id)
+                        .bind(expires)
+                        .bind(&json)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_insert_error)?;
+                    tx.commit().await?;
+                } else if origin.is_some() {
+                    // A loaded/saved session may only update an existing record.
+                    // Deletion (including clear_store) must win over a stale save.
+                    let updated = sqlx::query(AssertSqlSafe(self.sql.update.as_str()))
+                        .bind(expires)
+                        .bind(&json)
+                        .bind(&id)
+                        .execute(&self.pool)
+                        .await?;
+                    if updated.rows_affected() != 1 {
+                        return Err(crate::SessionConflict.into());
+                    }
+                } else {
+                    sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
+                        .bind(&id)
+                        .bind(expires)
+                        .bind(&json)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(map_insert_error)?;
+                }
+                let delete_sql = self.sql.delete_one.as_str();
+                finish_save(session, revision, write, async {
+                    sqlx::query(AssertSqlSafe(delete_sql))
+                        .bind(&id)
+                        .execute(&self.pool)
+                        .await
+                })
+                .await
+            }
+
+            async fn touch_session(&self, session: Session) -> crate::Result<Option<String>> {
+                if session.persistence_origin()?.as_deref() != Some(session.id()) {
+                    return self.store_session(session).await;
+                }
+                let id = session.id().to_string();
+                let attempt = session.persistence_attempt()?;
+                let origin = attempt.origin;
+                let expires = expiry_unix(&session);
+                let (expected_prefix, new_prefix, expiry_json) = touch_prefix_args(&id, &session)?;
+                let write = session.begin_backend_write(&origin, true).await?;
+                let updated = impl_sqlx_session_store!(
+                    @exec_touch $touch_mode,
+                    self,
+                    expires,
+                    expected_prefix,
+                    new_prefix,
+                    expiry_json,
+                    id
+                );
+                if updated.rows_affected() != 1 {
+                    return Err(crate::SessionConflict.into());
+                }
+                let delete_sql = self.sql.delete_one.as_str();
+                finish_touch(session, write, async {
+                    sqlx::query(AssertSqlSafe(delete_sql))
+                        .bind(&id)
+                        .execute(&self.pool)
+                        .await
+                })
+                .await
+            }
+
+            async fn destroy_session(&self, mut session: Session) -> crate::Result {
+                let deletion = session.begin_delete().await?;
+                sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
+                    .bind(deletion.id())
+                    .execute(&self.pool)
+                    .await?;
+                Ok(())
+            }
+
+            async fn clear_store(&self) -> crate::Result {
+                sqlx::query(AssertSqlSafe(self.sql.clear.as_str()))
+                    .execute(&self.pool)
+                    .await?;
+                Ok(())
+            }
+        }
+    };
+    (
+        @exec_touch indexed,
+        $self:ident,
+        $expires:ident,
+        $expected_prefix:ident,
+        $new_prefix:ident,
+        $expiry_json:ident,
+        $id:ident
+    ) => {
+        sqlx::query(AssertSqlSafe($self.sql.touch.as_str()))
+            .bind($expires)
+            .bind(&$expected_prefix)
+            .bind(&$new_prefix)
+            .bind(&$expiry_json)
+            .bind(&$id)
+            .execute(&$self.pool)
+            .await?
+    };
+    (
+        @exec_touch positional_mysql,
+        $self:ident,
+        $expires:ident,
+        $expected_prefix:ident,
+        $new_prefix:ident,
+        $expiry_json:ident,
+        $id:ident
+    ) => {
+        sqlx::query(AssertSqlSafe($self.sql.touch.as_str()))
+            .bind($expires)
+            .bind(&$expected_prefix)
+            .bind(&$expected_prefix)
+            .bind(&$expected_prefix)
+            .bind(&$new_prefix)
+            .bind(&$expected_prefix)
+            .bind(&$expiry_json)
+            .bind(&$id)
+            .execute(&$self.pool)
+            .await?
+    };
+}
+
 // ---------- Postgres ----------
 
 #[cfg(feature = "sqlx-postgres")]
@@ -126,7 +374,7 @@ mod pg {
     use super::*;
     use sqlx::PgPool;
 
-    use crate::{Result, Session, SessionStore, async_trait};
+    use crate::Result;
 
     fn build_sql(table: String) -> Arc<PrebuiltSql> {
         let load = format!(
@@ -162,45 +410,15 @@ mod pg {
         })
     }
 
-    /// PostgreSQL-backed session store.
-    #[derive(Clone)]
-    pub struct SqlxPostgresStore {
+    impl_sqlx_session_store!(
+        store_doc: "PostgreSQL-backed session store.",
+        name: SqlxPostgresStore,
         pool: PgPool,
-        sql: Arc<PrebuiltSql>,
-    }
-
-    impl std::fmt::Debug for SqlxPostgresStore {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("SqlxPostgresStore")
-                .field("pool", &self.pool)
-                .field("table", &self.sql.table)
-                .finish()
-        }
-    }
+        max_json_bytes: Option::<usize>::None,
+        touch_mode: indexed
+    );
 
     impl SqlxPostgresStore {
-        /// Create a store from an existing connection pool.
-        pub fn new(pool: PgPool) -> Self {
-            Self {
-                pool,
-                sql: build_sql("saysion_sessions".to_string()),
-            }
-        }
-
-        /// Connect to Postgres using a connection URL.
-        pub async fn from_url(url: &str) -> Result<Self> {
-            Ok(Self::new(PgPool::connect(url).await?))
-        }
-
-        /// Set a trusted SQL table identifier, optionally schema-qualified.
-        ///
-        /// String literals work directly. For a name from trusted application
-        /// configuration, use [`sqlx::AssertSqlSafe`] after validating it.
-        pub fn with_table(mut self, table: impl SqlSafeStr) -> Self {
-            self.sql = build_sql(table.into_sql_str().as_str().to_owned());
-            self
-        }
-
         /// Create the sessions table if it does not yet exist.
         ///
         /// Concurrent migrations in the same database are serialized through a
@@ -261,156 +479,6 @@ mod pg {
             transaction.commit().await?;
             Ok(())
         }
-
-        /// Delete at most 1,000 expired rows in one bounded batch.
-        ///
-        /// Call periodically, or use [`Self::cleanup_batch`] for a different
-        /// batch size and the number of removed rows. Rows in the current
-        /// second are retained until their exact expiry is certainly past.
-        pub async fn cleanup(&self) -> Result {
-            self.cleanup_batch(DEFAULT_CLEANUP_BATCH_SIZE).await?;
-            Ok(())
-        }
-
-        /// Delete one batch of expired rows, returning the number removed.
-        ///
-        /// `limit` must be between 1 and 10,000. Each call performs a single
-        /// delete statement; callers control scheduling of subsequent batches.
-        pub async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
-            let limit = cleanup_limit(limit)?;
-            Ok(sqlx::query(AssertSqlSafe(self.sql.cleanup.as_str()))
-                .bind(now_unix())
-                .bind(limit)
-                .execute(&self.pool)
-                .await?
-                .rows_affected())
-        }
-
-        /// Returns the number of stored sessions.
-        pub async fn count(&self) -> Result<i64> {
-            let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(self.sql.count.as_str()))
-                .fetch_one(&self.pool)
-                .await?;
-            Ok(n)
-        }
-    }
-
-    #[async_trait]
-    impl SessionStore for SqlxPostgresStore {
-        async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
-            let id = Session::id_from_cookie_value(&cookie_value)?;
-            let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(self.sql.load.as_str()))
-                .bind(&id)
-                .bind(now_unix())
-                .fetch_optional(&self.pool)
-                .await?;
-            match row {
-                Some((session,)) => parse_session(&session, &cookie_value),
-                None => Ok(None),
-            }
-        }
-
-        async fn store_session(&self, session: Session) -> Result<Option<String>> {
-            let id = session.id().to_string();
-            let attempt = session.persistence_attempt()?;
-            let origin = attempt.origin.clone();
-            let (json, revision) = session.serialize_json()?;
-            let expires = expiry_unix(&session);
-            let write = session.begin_backend_write(&origin, true).await?;
-            if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
-                let mut tx = self.pool.begin().await?;
-                let removed = sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
-                    .bind(origin)
-                    .execute(&mut *tx)
-                    .await?;
-                if removed.rows_affected() != 1 {
-                    return Err(crate::SessionConflict.into());
-                }
-                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
-                    .bind(&id)
-                    .bind(expires)
-                    .bind(&json)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_insert_error)?;
-                tx.commit().await?;
-            } else if origin.is_some() {
-                // A loaded/saved session may only update an existing record.
-                // Deletion (including clear_store) must win over a stale save.
-                let updated = sqlx::query(AssertSqlSafe(self.sql.update.as_str()))
-                    .bind(expires)
-                    .bind(&json)
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await?;
-                if updated.rows_affected() != 1 {
-                    return Err(crate::SessionConflict.into());
-                }
-            } else {
-                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
-                    .bind(&id)
-                    .bind(expires)
-                    .bind(&json)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(map_insert_error)?;
-            }
-            let delete_sql = self.sql.delete_one.as_str();
-            finish_save(session, revision, write, async {
-                sqlx::query(AssertSqlSafe(delete_sql))
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await
-            })
-            .await
-        }
-
-        async fn touch_session(&self, session: Session) -> Result<Option<String>> {
-            if session.persistence_origin()?.as_deref() != Some(session.id()) {
-                return self.store_session(session).await;
-            }
-            let id = session.id().to_string();
-            let attempt = session.persistence_attempt()?;
-            let origin = attempt.origin;
-            let expires = expiry_unix(&session);
-            let (expected_prefix, new_prefix, expiry_json) = touch_prefix_args(&id, &session)?;
-            let write = session.begin_backend_write(&origin, true).await?;
-            let updated = sqlx::query(AssertSqlSafe(self.sql.touch.as_str()))
-                .bind(expires)
-                .bind(&expected_prefix)
-                .bind(&new_prefix)
-                .bind(&expiry_json)
-                .bind(&id)
-                .execute(&self.pool)
-                .await?;
-            if updated.rows_affected() != 1 {
-                return Err(crate::SessionConflict.into());
-            }
-            let delete_sql = self.sql.delete_one.as_str();
-            finish_touch(session, write, async {
-                sqlx::query(AssertSqlSafe(delete_sql))
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await
-            })
-            .await
-        }
-
-        async fn destroy_session(&self, mut session: Session) -> Result {
-            let deletion = session.begin_delete().await?;
-            sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
-                .bind(deletion.id())
-                .execute(&self.pool)
-                .await?;
-            Ok(())
-        }
-
-        async fn clear_store(&self) -> Result {
-            sqlx::query(AssertSqlSafe(self.sql.clear.as_str()))
-                .execute(&self.pool)
-                .await?;
-            Ok(())
-        }
     }
 }
 
@@ -425,7 +493,7 @@ mod sqlite {
     use super::*;
     use sqlx::SqlitePool;
 
-    use crate::{Result, Session, SessionStore, async_trait};
+    use crate::Result;
 
     fn index_target(table: &str) -> (String, &str) {
         let index = expiry_index_name(table);
@@ -646,9 +714,9 @@ mod sqlite {
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
         let cleanup = format!(
-            "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < ? \
-             AND id IN (SELECT id FROM {table} WHERE expires IS NOT NULL AND expires < ? \
-             ORDER BY expires, id LIMIT ?)"
+            "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < ?1 \
+             AND id IN (SELECT id FROM {table} WHERE expires IS NOT NULL AND expires < ?1 \
+             ORDER BY expires, id LIMIT ?2)"
         );
         Arc::new(PrebuiltSql {
             table,
@@ -663,41 +731,26 @@ mod sqlite {
         })
     }
 
-    /// SQLite-backed session store.
-    #[derive(Clone)]
-    pub struct SqlxSqliteStore {
+    impl_sqlx_session_store!(
+        store_doc: "SQLite-backed session store.",
+        name: SqlxSqliteStore,
         pool: SqlitePool,
-        sql: Arc<PrebuiltSql>,
-    }
-
-    impl std::fmt::Debug for SqlxSqliteStore {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("SqlxSqliteStore")
-                .field("pool", &self.pool)
-                .field("table", &self.sql.table)
-                .finish()
-        }
-    }
+        max_json_bytes: Option::<usize>::None,
+        touch_mode: indexed
+    );
 
     impl SqlxSqliteStore {
-        pub fn new(pool: SqlitePool) -> Self {
-            Self {
-                pool,
-                sql: build_sql("saysion_sessions".to_string()),
-            }
-        }
-
-        pub async fn from_url(url: &str) -> Result<Self> {
-            Ok(Self::new(SqlitePool::connect(url).await?))
-        }
-
-        /// Set a trusted SQL table identifier, optionally schema-qualified.
-        ///
-        /// String literals work directly. For a name from trusted application
-        /// configuration, use [`sqlx::AssertSqlSafe`] after validating it.
-        pub fn with_table(mut self, table: impl SqlSafeStr) -> Self {
-            self.sql = build_sql(table.into_sql_str().as_str().to_owned());
-            self
+        /// Open or create a file-backed SQLite database tuned for concurrent
+        /// session workloads (`WAL` journal mode, `NORMAL` synchronous
+        /// durability, and a 5-second `busy_timeout`).
+        pub async fn connect_wal(path: impl AsRef<std::path::Path>) -> Result<Self> {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+                .busy_timeout(std::time::Duration::from_secs(5));
+            Ok(Self::new(SqlitePool::connect_with(options).await?))
         }
 
         pub async fn migrate(&self) -> Result {
@@ -727,150 +780,6 @@ mod sqlite {
             tx.commit().await?;
             Ok(())
         }
-
-        /// Delete at most 1,000 expired rows in one bounded batch.
-        pub async fn cleanup(&self) -> Result {
-            self.cleanup_batch(DEFAULT_CLEANUP_BATCH_SIZE).await?;
-            Ok(())
-        }
-
-        /// Delete 1..=10,000 expired rows at most and return the number removed.
-        pub async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
-            let limit = cleanup_limit(limit)?;
-            let now = now_unix();
-            Ok(sqlx::query(AssertSqlSafe(self.sql.cleanup.as_str()))
-                .bind(now)
-                .bind(now)
-                .bind(limit)
-                .execute(&self.pool)
-                .await?
-                .rows_affected())
-        }
-
-        pub async fn count(&self) -> Result<i64> {
-            let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(self.sql.count.as_str()))
-                .fetch_one(&self.pool)
-                .await?;
-            Ok(n)
-        }
-    }
-
-    #[async_trait]
-    impl SessionStore for SqlxSqliteStore {
-        async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
-            let id = Session::id_from_cookie_value(&cookie_value)?;
-            let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(self.sql.load.as_str()))
-                .bind(&id)
-                .bind(now_unix())
-                .fetch_optional(&self.pool)
-                .await?;
-            match row {
-                Some((session,)) => parse_session(&session, &cookie_value),
-                None => Ok(None),
-            }
-        }
-
-        async fn store_session(&self, session: Session) -> Result<Option<String>> {
-            let id = session.id().to_string();
-            let attempt = session.persistence_attempt()?;
-            let origin = attempt.origin.clone();
-            let (json, revision) = session.serialize_json()?;
-            let expires = expiry_unix(&session);
-            let write = session.begin_backend_write(&origin, true).await?;
-            if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
-                let mut tx = self.pool.begin().await?;
-                let removed = sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
-                    .bind(origin)
-                    .execute(&mut *tx)
-                    .await?;
-                if removed.rows_affected() != 1 {
-                    return Err(crate::SessionConflict.into());
-                }
-                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
-                    .bind(&id)
-                    .bind(expires)
-                    .bind(&json)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_insert_error)?;
-                tx.commit().await?;
-            } else if origin.is_some() {
-                // A loaded/saved session may only update an existing record.
-                // Deletion (including clear_store) must win over a stale save.
-                let updated = sqlx::query(AssertSqlSafe(self.sql.update.as_str()))
-                    .bind(expires)
-                    .bind(&json)
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await?;
-                if updated.rows_affected() != 1 {
-                    return Err(crate::SessionConflict.into());
-                }
-            } else {
-                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
-                    .bind(&id)
-                    .bind(expires)
-                    .bind(&json)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(map_insert_error)?;
-            }
-            let delete_sql = self.sql.delete_one.as_str();
-            finish_save(session, revision, write, async {
-                sqlx::query(AssertSqlSafe(delete_sql))
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await
-            })
-            .await
-        }
-
-        async fn touch_session(&self, session: Session) -> Result<Option<String>> {
-            if session.persistence_origin()?.as_deref() != Some(session.id()) {
-                return self.store_session(session).await;
-            }
-            let id = session.id().to_string();
-            let attempt = session.persistence_attempt()?;
-            let origin = attempt.origin;
-            let expires = expiry_unix(&session);
-            let (expected_prefix, new_prefix, expiry_json) = touch_prefix_args(&id, &session)?;
-            let write = session.begin_backend_write(&origin, true).await?;
-            let updated = sqlx::query(AssertSqlSafe(self.sql.touch.as_str()))
-                .bind(expires)
-                .bind(&expected_prefix)
-                .bind(&new_prefix)
-                .bind(&expiry_json)
-                .bind(&id)
-                .execute(&self.pool)
-                .await?;
-            if updated.rows_affected() != 1 {
-                return Err(crate::SessionConflict.into());
-            }
-            let delete_sql = self.sql.delete_one.as_str();
-            finish_touch(session, write, async {
-                sqlx::query(AssertSqlSafe(delete_sql))
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await
-            })
-            .await
-        }
-
-        async fn destroy_session(&self, mut session: Session) -> Result {
-            let deletion = session.begin_delete().await?;
-            sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
-                .bind(deletion.id())
-                .execute(&self.pool)
-                .await?;
-            Ok(())
-        }
-
-        async fn clear_store(&self) -> Result {
-            sqlx::query(AssertSqlSafe(self.sql.clear.as_str()))
-                .execute(&self.pool)
-                .await?;
-            Ok(())
-        }
     }
 }
 
@@ -885,7 +794,41 @@ mod mysql {
     use super::*;
     use sqlx::{MySqlPool, Row, ValueRef};
 
-    use crate::{Result, Session, SessionStore, async_trait};
+    use crate::Result;
+
+    const MYSQL_MIGRATE_LOCK: &str = "saysion_migrate_v1";
+    const MYSQL_MIGRATE_LOCK_TIMEOUT_SECS: i32 = 30;
+
+    /// Detaches a pooled MySQL connection if dropped before explicitly
+    /// releasing its session-level `GET_LOCK`, preventing cancelled or failed
+    /// migrations from returning a still-locked connection to the pool.
+    struct MysqlMigrateLockGuard {
+        conn: Option<sqlx::pool::PoolConnection<sqlx::MySql>>,
+    }
+
+    impl MysqlMigrateLockGuard {
+        fn conn_mut(&mut self) -> &mut sqlx::MySqlConnection {
+            self.conn.as_mut().expect("migration connection active")
+        }
+
+        async fn release(mut self) -> Result {
+            if let Some(mut conn) = self.conn.take() {
+                let _: (Option<i64>,) = sqlx::query_as("SELECT RELEASE_LOCK(?)")
+                    .bind(MYSQL_MIGRATE_LOCK)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for MysqlMigrateLockGuard {
+        fn drop(&mut self) {
+            if let Some(conn) = self.conn.take() {
+                let _ = conn.detach();
+            }
+        }
+    }
 
     fn metadata_flag(row: &sqlx::mysql::MySqlRow, name: &str, enabled: &[u8]) -> Result<bool> {
         match row.try_get::<&[u8], _>(name) {
@@ -1042,48 +985,33 @@ mod mysql {
         })
     }
 
-    /// MySQL/MariaDB-backed session store.
-    #[derive(Clone)]
-    pub struct SqlxMySqlStore {
+    impl_sqlx_session_store!(
+        store_doc: "MySQL/MariaDB-backed session store.",
+        name: SqlxMySqlStore,
         pool: MySqlPool,
-        sql: Arc<PrebuiltSql>,
-    }
-
-    impl std::fmt::Debug for SqlxMySqlStore {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("SqlxMySqlStore")
-                .field("pool", &self.pool)
-                .field("table", &self.sql.table)
-                .finish()
-        }
-    }
+        max_json_bytes: Some(MAX_SESSION_JSON_BYTES),
+        touch_mode: positional_mysql
+    );
 
     impl SqlxMySqlStore {
-        pub fn new(pool: MySqlPool) -> Self {
-            Self {
-                pool,
-                sql: build_sql("saysion_sessions".to_string()),
-            }
-        }
-
-        pub async fn from_url(url: &str) -> Result<Self> {
-            Ok(Self::new(MySqlPool::connect(url).await?))
-        }
-
-        /// Set a trusted SQL table identifier, optionally schema-qualified.
-        ///
-        /// String literals work directly. For a name from trusted application
-        /// configuration, use [`sqlx::AssertSqlSafe`] after validating it.
-        pub fn with_table(mut self, table: impl SqlSafeStr) -> Self {
-            self.sql = build_sql(table.into_sql_str().as_str().to_owned());
-            self
-        }
-
         pub async fn migrate(&self) -> Result {
             let table = &self.sql.table;
             // Reuse this connection for DDL and metadata so a single-connection
-            // pool never waits for itself while checking engine and charset.
+            // pool never waits for itself while checking engine and charset,
+            // and serialize concurrent multi-alias migrations via GET_LOCK.
             let mut connection = self.pool.acquire().await?;
+            let (acquired,): (Option<i64>,) = sqlx::query_as("SELECT GET_LOCK(?, ?)")
+                .bind(MYSQL_MIGRATE_LOCK)
+                .bind(MYSQL_MIGRATE_LOCK_TIMEOUT_SECS)
+                .fetch_one(&mut *connection)
+                .await?;
+            anyhow::ensure!(
+                acquired == Some(1),
+                "timed out waiting for MySQL session migration lock"
+            );
+            let mut guard = MysqlMigrateLockGuard {
+                conn: Some(connection),
+            };
             let sql = format!(
                 "CREATE TABLE IF NOT EXISTS {table} (\
                     id VARCHAR(128) PRIMARY KEY NOT NULL, \
@@ -1092,14 +1020,14 @@ mod mysql {
                 ) ENGINE=InnoDB"
             );
             sqlx::query(AssertSqlSafe(sql))
-                .execute(&mut *connection)
+                .execute(guard.conn_mut())
                 .await?;
             let (database, name) = table_status_target(table);
             let statuses = sqlx::query(AssertSqlSafe(format!(
                 "SHOW TABLE STATUS {database} WHERE Name = ?"
             )))
             .bind(&name)
-            .fetch_all(&mut *connection)
+            .fetch_all(guard.conn_mut())
             .await?;
             // Metadata collation can match more than one case-sensitive table.
             // Prefer the exact name; a sole folded match covers deployments
@@ -1122,7 +1050,7 @@ mod mysql {
             let column = sqlx::query(AssertSqlSafe(format!(
                 "SHOW FULL COLUMNS FROM {table} LIKE 'session'"
             )))
-            .fetch_one(&mut *connection)
+            .fetch_one(guard.conn_mut())
             .await?;
             let collation: Option<String> = column.try_get("Collation")?;
             anyhow::ensure!(
@@ -1131,180 +1059,30 @@ mod mysql {
                     .is_some_and(|name| name.starts_with("utf8mb4_")),
                 "MySQL session column must use utf8mb4; migrate the existing column explicitly before using this store"
             );
-            if has_expiry_index(&mut connection, table).await? {
-                return Ok(());
-            }
-            let sql = format!(
-                "CREATE INDEX {} ON {} (expires, id)",
-                expiry_index_name(table),
-                table
-            );
-            if let Err(error) = sqlx::query(AssertSqlSafe(sql))
-                .execute(&mut *connection)
-                .await
-            {
-                // MySQL has no CREATE INDEX IF NOT EXISTS. Only suppress the
-                // precise duplicate-index error, including concurrent startups.
-                let duplicate = error
-                    .as_database_error()
-                    .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-                    .is_some_and(|error| error.number() == 1061);
-                if !duplicate {
-                    return Err(error.into());
+            if !has_expiry_index(guard.conn_mut(), table).await? {
+                let sql = format!(
+                    "CREATE INDEX {} ON {} (expires, id)",
+                    expiry_index_name(table),
+                    table
+                );
+                if let Err(error) = sqlx::query(AssertSqlSafe(sql))
+                    .execute(guard.conn_mut())
+                    .await
+                {
+                    // MySQL has no CREATE INDEX IF NOT EXISTS. Only suppress the
+                    // precise duplicate-index error, including concurrent startups.
+                    let duplicate = error
+                        .as_database_error()
+                        .and_then(|error| {
+                            error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                        })
+                        .is_some_and(|error| error.number() == 1061);
+                    if !duplicate {
+                        return Err(error.into());
+                    }
                 }
             }
-            Ok(())
-        }
-
-        /// Delete at most 1,000 expired rows in one bounded batch.
-        pub async fn cleanup(&self) -> Result {
-            self.cleanup_batch(DEFAULT_CLEANUP_BATCH_SIZE).await?;
-            Ok(())
-        }
-
-        /// Delete 1..=10,000 expired rows at most and return the number removed.
-        pub async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
-            let limit = cleanup_limit(limit)?;
-            Ok(sqlx::query(AssertSqlSafe(self.sql.cleanup.as_str()))
-                .bind(now_unix())
-                .bind(limit)
-                .execute(&self.pool)
-                .await?
-                .rows_affected())
-        }
-
-        pub async fn count(&self) -> Result<i64> {
-            let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(self.sql.count.as_str()))
-                .fetch_one(&self.pool)
-                .await?;
-            Ok(n)
-        }
-    }
-
-    #[async_trait]
-    impl SessionStore for SqlxMySqlStore {
-        async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
-            let id = Session::id_from_cookie_value(&cookie_value)?;
-            let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(self.sql.load.as_str()))
-                .bind(&id)
-                .bind(now_unix())
-                .fetch_optional(&self.pool)
-                .await?;
-            match row {
-                Some((session,)) => parse_session(&session, &cookie_value),
-                None => Ok(None),
-            }
-        }
-
-        async fn store_session(&self, session: Session) -> Result<Option<String>> {
-            let id = session.id().to_string();
-            let (json, revision) = session.serialize_json()?;
-            anyhow::ensure!(
-                json.len() <= MAX_SESSION_JSON_BYTES,
-                "serialized MySQL session exceeds the TEXT limit of {MAX_SESSION_JSON_BYTES} bytes"
-            );
-            // An entirely local size rejection has not attempted a backend
-            // write, so it must not consume a fresh session's insert authority.
-            let attempt = session.persistence_attempt()?;
-            let origin = attempt.origin.clone();
-            let expires = expiry_unix(&session);
-            let write = session.begin_backend_write(&origin, true).await?;
-            if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
-                let mut tx = self.pool.begin().await?;
-                let removed = sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
-                    .bind(origin)
-                    .execute(&mut *tx)
-                    .await?;
-                if removed.rows_affected() != 1 {
-                    return Err(crate::SessionConflict.into());
-                }
-                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
-                    .bind(&id)
-                    .bind(expires)
-                    .bind(&json)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_insert_error)?;
-                tx.commit().await?;
-            } else if origin.is_some() {
-                // A loaded/saved session may only update an existing record.
-                // Deletion (including clear_store) must win over a stale save.
-                let updated = sqlx::query(AssertSqlSafe(self.sql.update.as_str()))
-                    .bind(expires)
-                    .bind(&json)
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await?;
-                if updated.rows_affected() != 1 {
-                    return Err(crate::SessionConflict.into());
-                }
-            } else {
-                sqlx::query(AssertSqlSafe(self.sql.insert.as_str()))
-                    .bind(&id)
-                    .bind(expires)
-                    .bind(&json)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(map_insert_error)?;
-            }
-            let delete_sql = self.sql.delete_one.as_str();
-            finish_save(session, revision, write, async {
-                sqlx::query(AssertSqlSafe(delete_sql))
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await
-            })
-            .await
-        }
-
-        async fn touch_session(&self, session: Session) -> Result<Option<String>> {
-            if session.persistence_origin()?.as_deref() != Some(session.id()) {
-                return self.store_session(session).await;
-            }
-            let id = session.id().to_string();
-            let attempt = session.persistence_attempt()?;
-            let origin = attempt.origin;
-            let expires = expiry_unix(&session);
-            let (expected_prefix, new_prefix, expiry_json) = touch_prefix_args(&id, &session)?;
-            let write = session.begin_backend_write(&origin, true).await?;
-            let updated = sqlx::query(AssertSqlSafe(self.sql.touch.as_str()))
-                .bind(expires)
-                .bind(&expected_prefix)
-                .bind(&expected_prefix)
-                .bind(&expected_prefix)
-                .bind(&new_prefix)
-                .bind(&expected_prefix)
-                .bind(&expiry_json)
-                .bind(&id)
-                .execute(&self.pool)
-                .await?;
-            if updated.rows_affected() != 1 {
-                return Err(crate::SessionConflict.into());
-            }
-            let delete_sql = self.sql.delete_one.as_str();
-            finish_touch(session, write, async {
-                sqlx::query(AssertSqlSafe(delete_sql))
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await
-            })
-            .await
-        }
-
-        async fn destroy_session(&self, mut session: Session) -> Result {
-            let deletion = session.begin_delete().await?;
-            sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
-                .bind(deletion.id())
-                .execute(&self.pool)
-                .await?;
-            Ok(())
-        }
-
-        async fn clear_store(&self) -> Result {
-            sqlx::query(AssertSqlSafe(self.sql.clear.as_str()))
-                .execute(&self.pool)
-                .await?;
-            Ok(())
+            guard.release().await
         }
     }
 }
