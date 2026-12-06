@@ -38,24 +38,37 @@ fn metadata_only_edits_require_persistence() {
     );
 }
 
-#[test]
-fn resetting_one_clone_does_not_acknowledge_another_clones_metadata() {
-    let mut first = Session::new();
-    let mut second = first.clone();
+#[tokio::test]
+async fn clones_share_regenerated_identity_expiry_and_outgoing_cookie() -> saysion::Result {
+    let store = MemoryStore::new();
+    let old_cookie = store.store_session(Session::new()).await?.unwrap();
+    let parent = store.load_session(old_cookie.clone()).await?.unwrap();
+    let old_id = parent.id().to_owned();
+
+    // Simulate passing a cloned Session handle into an auth helper that rotates
+    // identity (Session Fixation defense) and sets an updated expiry.
+    let mut auth_clone = parent.clone();
     let expiry = time::OffsetDateTime::now_utc() + time::Duration::HOUR;
+    auth_clone.regenerate();
+    auth_clone.set_expiry(expiry);
+    auth_clone.insert("user_id", 42_u64)?;
+    let rotated_id = auth_clone.id().to_owned();
+    assert_ne!(rotated_id, old_id);
+    drop(auth_clone);
 
-    first.set_expiry(expiry);
-    assert!(!second.data_changed());
-    assert_eq!(second.expiry(), None);
-    second.regenerate();
-    second.reset_data_changed();
-    assert!(first.data_changed());
-    assert!(!second.data_changed());
-
-    second.set_cookie_value("other-cookie".to_string());
-    first.reset_data_changed();
-    assert!(!first.data_changed());
-    assert!(second.data_changed());
+    // Parent handle in middleware Depot observes the rotated ID, expiry, dirty
+    // state, and outgoing Set-Cookie token.
+    assert_eq!(parent.id(), rotated_id);
+    assert_eq!(parent.expiry(), Some(&expiry));
+    assert!(parent.data_changed());
+    let new_cookie = store.store_session(parent).await?.unwrap();
+    assert_ne!(new_cookie, old_cookie);
+    assert!(store.load_session(old_cookie).await?.is_none());
+    let loaded = store.load_session(new_cookie).await?.unwrap();
+    assert_eq!(loaded.id(), rotated_id);
+    assert_eq!(loaded.expiry(), Some(&expiry));
+    assert_eq!(loaded.get::<u64>("user_id"), Some(42));
+    Ok(())
 }
 
 #[tokio::test]

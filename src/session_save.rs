@@ -1,14 +1,18 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::{Result, Session, SessionConflict};
 
 /// The immutable serialized representation captured for a server-side save.
 ///
 /// Its JSON and postcard fields match [`Session`], but it has no mutation or
-/// lifecycle methods. Cloning it cannot modify the pending save's contents.
+/// lifecycle methods. Cloning it shares the immutable map via `Arc` without
+/// copying keys or values, and cannot modify the pending save's contents.
 #[derive(Clone, serde::Serialize)]
 pub struct SessionSnapshot {
     id: String,
     expiry: Option<time::OffsetDateTime>,
-    data: std::collections::HashMap<String, String>,
+    data: Arc<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for SessionSnapshot {
@@ -23,7 +27,7 @@ impl SessionSnapshot {
     pub(crate) fn new(
         id: String,
         expiry: Option<time::OffsetDateTime>,
-        data: std::collections::HashMap<String, String>,
+        data: Arc<HashMap<String, String>>,
     ) -> Self {
         Self { id, expiry, data }
     }
@@ -41,6 +45,16 @@ impl SessionSnapshot {
     /// Read a captured raw JSON value without acquiring a session lock.
     pub fn get_raw(&self, key: &str) -> Option<&str> {
         self.data.get(key).map(String::as_str)
+    }
+
+    /// Serialize this snapshot to JSON in the wire format expected by [`Session`].
+    pub fn to_json(&self) -> std::result::Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Serialize this snapshot to postcard bytes in the wire format expected by [`Session`].
+    pub fn to_postcard(&self) -> std::result::Result<Vec<u8>, postcard::Error> {
+        postcard::to_stdvec(self)
     }
 }
 
@@ -66,7 +80,7 @@ pub struct SessionSave {
     snapshot: SessionSnapshot,
     revision: crate::session::SaveRevision,
     origin: Option<String>,
-    write_receipt: std::sync::Arc<()>,
+    write_receipt: Arc<()>,
     write_started: std::sync::atomic::AtomicBool,
 }
 
@@ -87,7 +101,7 @@ impl SessionSave {
             snapshot,
             revision,
             origin: attempt.origin,
-            write_receipt: std::sync::Arc::new(()),
+            write_receipt: Arc::new(()),
             write_started: std::sync::atomic::AtomicBool::new(false),
         })
     }
