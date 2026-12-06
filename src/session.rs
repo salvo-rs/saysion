@@ -214,8 +214,6 @@ pub(crate) fn serialize_wire_session<S: Serializer>(
     .serialize(serializer)
 }
 
-const POSTCARD_PRINCIPAL_TAG: u8 = 1;
-
 impl Serialize for WireSession<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
@@ -230,19 +228,12 @@ impl Serialize for WireSession<'_> {
                 state.serialize_field("principal", principal)?;
             }
             state.end()
-        } else if let Some(principal) = self.principal {
-            let mut state = serializer.serialize_struct("Session", 5)?;
-            state.serialize_field("id", self.id)?;
-            state.serialize_field("expiry", &self.expiry)?;
-            state.serialize_field("data", self.data)?;
-            state.serialize_field("principal_tag", &POSTCARD_PRINCIPAL_TAG)?;
-            state.serialize_field("principal", principal)?;
-            state.end()
         } else {
-            let mut state = serializer.serialize_struct("Session", 3)?;
+            let mut state = serializer.serialize_struct("Session", 4)?;
             state.serialize_field("id", self.id)?;
             state.serialize_field("expiry", &self.expiry)?;
             state.serialize_field("data", self.data)?;
+            state.serialize_field("principal", &self.principal)?;
             state.end()
         }
     }
@@ -261,6 +252,14 @@ struct OwnedJsonWireSession {
 
 #[derive(Deserialize)]
 struct OwnedBinaryWireSession {
+    id: String,
+    expiry: Option<DateTime>,
+    data: HashMap<String, RawJson>,
+    principal: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyBinaryWireSession {
     id: String,
     expiry: Option<DateTime>,
     data: HashMap<String, RawJson>,
@@ -462,48 +461,8 @@ impl<'de> Deserialize<'de> for Session {
             };
             (wire.id, wire.expiry, data, wire.principal)
         } else {
-            struct BinarySessionVisitor;
-
-            impl<'de> serde::de::Visitor<'de> for BinarySessionVisitor {
-                type Value = (
-                    String,
-                    Option<DateTime>,
-                    HashMap<String, RawJson>,
-                    Option<String>,
-                );
-
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a binary session tuple")
-                }
-
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> Result<Self::Value, A::Error> {
-                    let id = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                    let expiry = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                    let data = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                    let principal = match seq.next_element::<u8>() {
-                        Ok(Some(POSTCARD_PRINCIPAL_TAG)) => Some(
-                            seq.next_element::<String>()?
-                                .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?,
-                        ),
-                        Ok(Some(_)) => {
-                            return Err(serde::de::Error::custom("invalid session principal tag"));
-                        }
-                        Ok(None) | Err(_) => None,
-                    };
-                    Ok((id, expiry, data, principal))
-                }
-            }
-
-            deserializer.deserialize_tuple(5, BinarySessionVisitor)?
+            let wire = OwnedBinaryWireSession::deserialize(deserializer)?;
+            (wire.id, wire.expiry, wire.data, wire.principal)
         };
         Ok(Self::from_wire_parts(id, expiry, data, principal))
     }
@@ -652,32 +611,27 @@ impl Session {
         }
     }
 
-    /// Decode a postcard-encoded session, accepting both the legacy 3-field
-    /// `(id, expiry, data)` layout and the tagged 4-field layout carrying an
-    /// optional principal while rejecting any other trailing bytes.
+    /// Decode a postcard-encoded cookie session, accepting both the current
+    /// 4-field `(id, expiry, data, Option<principal>)` layout and the legacy
+    /// 3-field `(id, expiry, data)` layout while rejecting trailing bytes.
     pub(crate) fn decode_postcard_slice(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        let (wire, rest) = postcard::take_from_bytes::<OwnedBinaryWireSession>(bytes)?;
-        let principal = if rest.is_empty() {
-            None
-        } else {
-            let (&tag, after_tag) = rest
-                .split_first()
-                .ok_or(postcard::Error::DeserializeUnexpectedEnd)?;
-            if tag != POSTCARD_PRINCIPAL_TAG {
-                return Err(postcard::Error::DeserializeBadEncoding);
+        match postcard::take_from_bytes::<OwnedBinaryWireSession>(bytes) {
+            Ok((wire, [])) => Ok(Self::from_wire_parts(
+                wire.id,
+                wire.expiry,
+                wire.data,
+                wire.principal,
+            )),
+            Ok(_) => Err(postcard::Error::DeserializeBadEncoding),
+            Err(postcard::Error::DeserializeUnexpectedEnd) => {
+                let (wire, rest) = postcard::take_from_bytes::<LegacyBinaryWireSession>(bytes)?;
+                if !rest.is_empty() {
+                    return Err(postcard::Error::DeserializeBadEncoding);
+                }
+                Ok(Self::from_wire_parts(wire.id, wire.expiry, wire.data, None))
             }
-            let (principal, trailing) = postcard::take_from_bytes::<String>(after_tag)?;
-            if !trailing.is_empty() {
-                return Err(postcard::Error::DeserializeBadEncoding);
-            }
-            Some(principal)
-        };
-        Ok(Self::from_wire_parts(
-            wire.id,
-            wire.expiry,
-            wire.data,
-            principal,
-        ))
+            Err(error) => Err(error),
+        }
     }
 
     fn shared(&self) -> &Arc<SessionShared> {
@@ -1008,6 +962,11 @@ impl Session {
         // Never let a late update completion roll back a rotated identity.
         if origin.is_none() || captured_rotation_from.as_deref() == origin.as_deref() {
             *origin = Some(target_id.clone());
+            *shared
+                .persisted_principal
+                .write()
+                .unwrap_or_else(|error| error.into_inner()) = target_principal;
+        } else if origin.as_deref() == Some(target_id.as_str()) {
             *shared
                 .persisted_principal
                 .write()

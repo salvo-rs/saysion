@@ -1,4 +1,4 @@
-use saysion::{MemoryStore, PrincipalSessionStore, Session};
+use saysion::{MemoryStore, PrincipalSessionStore, Session, SessionStore};
 
 async fn assert_principal_revocation<S: PrincipalSessionStore>(store: &S) -> saysion::Result {
     let mut alice_web = Session::new();
@@ -98,16 +98,17 @@ fn cookie_stores_decode_legacy_three_field_postcard_and_roundtrip_principal() ->
     assert_eq!(loaded.get::<String>("user").as_deref(), Some("alice"));
     assert_eq!(loaded.principal(), None);
 
-    // Trailing 0x00 byte after a 3-field payload must still be rejected.
+    // Trailing invalid byte after a legacy 3-field payload must be rejected.
     let mut bad_trailing = legacy_bytes;
-    bad_trailing.push(0x00);
+    bad_trailing.push(0x02);
     assert!(
         store
             .decode_session(&BASE64_STANDARD.encode(&bad_trailing))
             .is_err()
     );
 
-    // Principal-bound sessions roundtrip through client cookie codecs.
+    // Principal-bound sessions roundtrip through client cookie codecs, and
+    // trailing bytes after a current 4-field cookie are rejected.
     let mut bound = Session::new();
     bound.set_principal("acct:42");
     bound.insert("role", "owner")?;
@@ -115,20 +116,19 @@ fn cookie_stores_decode_legacy_three_field_postcard_and_roundtrip_principal() ->
     let decoded = store.decode_session(&cookie)?.unwrap();
     assert_eq!(decoded.principal().as_deref(), Some("acct:42"));
     assert_eq!(decoded.get::<String>("role").as_deref(), Some("owner"));
+
+    let mut current_with_trailing = BASE64_STANDARD.decode(&cookie)?;
+    current_with_trailing.push(0x00);
+    assert!(
+        store
+            .decode_session(&BASE64_STANDARD.encode(&current_with_trailing))
+            .is_err()
+    );
     Ok(())
 }
 
 #[test]
-fn public_postcard_serde_preserves_principal_and_decodes_legacy_three_field() -> saysion::Result {
-    use std::collections::HashMap;
-
-    #[derive(serde::Serialize)]
-    struct LegacyThreeFieldSession<'a> {
-        id: &'a str,
-        expiry: Option<time::OffsetDateTime>,
-        data: HashMap<&'a str, &'a str>,
-    }
-
+fn public_postcard_serde_preserves_principal_and_enclosing_values() -> saysion::Result {
     let mut bound = Session::new();
     bound.set_principal("user:alice");
     bound.insert("role", "admin")?;
@@ -145,19 +145,40 @@ fn public_postcard_serde_preserves_principal_and_decodes_legacy_three_field() ->
     assert_eq!(decoded_unbound.principal(), None);
     assert_eq!(decoded_unbound.get::<String>("k").as_deref(), Some("v"));
 
-    let legacy = LegacyThreeFieldSession {
-        id: "legacy-postcard-id",
-        expiry: None,
-        data: HashMap::from([("user", "\"bob\"")]),
-    };
-    let legacy_bytes = postcard::to_stdvec(&legacy)?;
-    let decoded_legacy: Session = postcard::from_bytes(&legacy_bytes)?;
-    assert_eq!(decoded_legacy.id(), "legacy-postcard-id");
-    assert_eq!(decoded_legacy.principal(), None);
-    assert_eq!(decoded_legacy.get::<String>("user").as_deref(), Some("bob"));
+    // Embedded in enclosing postcard tuples and collections, both unbound and
+    // bound sessions must have a self-contained wire boundary.
+    let tuple_bytes = postcard::to_stdvec(&(unbound.clone(), 42_u8))?;
+    let (decoded_in_tuple, marker): (Session, u8) = postcard::from_bytes(&tuple_bytes)?;
+    assert_eq!(decoded_in_tuple.principal(), None);
+    assert_eq!(decoded_in_tuple.get::<String>("k").as_deref(), Some("v"));
+    assert_eq!(marker, 42);
 
-    let mut bad_trailing = legacy_bytes;
-    bad_trailing.push(0x00);
-    assert!(postcard::from_bytes::<Session>(&bad_trailing).is_err());
+    let list_bytes = postcard::to_stdvec(&vec![unbound, bound])?;
+    let decoded_list: Vec<Session> = postcard::from_bytes(&list_bytes)?;
+    assert_eq!(decoded_list.len(), 2);
+    assert_eq!(decoded_list[0].principal(), None);
+    assert_eq!(decoded_list[1].principal().as_deref(), Some("user:alice"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_non_rotating_saves_refresh_persisted_principal() -> saysion::Result {
+    let store = MemoryStore::new();
+    let mut session = Session::new();
+    session.set_principal("user:alice");
+    let cookie = store.store_session(session).await?.unwrap();
+
+    // Load Alice-bound session, rebind to Bob without rotating, save a clone,
+    // then clear principal and save again: Bob must not retain a stale binding.
+    let mut loaded = store.load_session(cookie.clone()).await?.unwrap();
+    loaded.set_principal("user:bob");
+    assert!(store.store_session(loaded.clone()).await?.is_none());
+
+    loaded.clear_principal();
+    assert!(store.store_session(loaded).await?.is_none());
+
+    assert_eq!(store.destroy_principal("user:alice").await?, 0);
+    assert_eq!(store.destroy_principal("user:bob").await?, 0);
+    assert!(store.load_session(cookie).await?.is_some());
     Ok(())
 }

@@ -20,8 +20,27 @@ elseif ttl == 0 then
     redis.call('SET', KEYS[2], ARGV[1])
 end
 redis.call('DEL', KEYS[1])
+if KEYS[3] ~= '' and ARGV[3] ~= '' then
+    redis.call('ZREM', KEYS[3], ARGV[3])
+end
+if ttl >= 0 and KEYS[4] ~= '' and ARGV[4] ~= '' then
+    local score = tonumber(ARGV[5])
+    local now_ms = tonumber(ARGV[6])
+    local perm_score = tonumber(ARGV[7])
+    redis.call('ZADD', KEYS[4], score, ARGV[4])
+    redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', now_ms)
+    local top = redis.call('ZRANGE', KEYS[4], -1, -1, 'WITHSCORES')
+    if #top == 2 then
+        local max_score = tonumber(top[2])
+        if max_score >= perm_score then
+            redis.call('PERSIST', KEYS[4])
+        else
+            redis.call('PEXPIREAT', KEYS[4], max_score)
+        end
+    end
+end
 return 1";
-const ROTATE_SHA1: &str = "94ebbed109a5abab6b98de9551d24221f3c4b67a";
+const ROTATE_SHA1: &str = "d35900da3580a1d224b8c545dbfd1a9fd7f4d570";
 const TOUCH_LUA: &str = "\
 local raw = redis.call('GET', KEYS[1])
 if not raw then
@@ -30,6 +49,9 @@ end
 local ttl = tonumber(ARGV[3])
 if ttl < 0 then
     redis.call('DEL', KEYS[1])
+    if KEYS[2] ~= '' and ARGV[4] ~= '' then
+        redis.call('ZREM', KEYS[2], ARGV[4])
+    end
     return 1
 end
 local prefix = ARGV[1]
@@ -46,34 +68,65 @@ if ttl > 0 then
 else
     redis.call('SET', KEYS[1], updated)
 end
+if KEYS[2] ~= '' and ARGV[4] ~= '' then
+    local score = tonumber(ARGV[5])
+    local now_ms = tonumber(ARGV[6])
+    local perm_score = tonumber(ARGV[7])
+    redis.call('ZADD', KEYS[2], score, ARGV[4])
+    redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now_ms)
+    local top = redis.call('ZRANGE', KEYS[2], -1, -1, 'WITHSCORES')
+    if #top == 2 then
+        local max_score = tonumber(top[2])
+        if max_score >= perm_score then
+            redis.call('PERSIST', KEYS[2])
+        else
+            redis.call('PEXPIREAT', KEYS[2], max_score)
+        end
+    end
+end
 return 1";
-const TOUCH_SHA1: &str = "678d2cbc81eb0b0debed1cb7bdca34556df93100";
+const TOUCH_SHA1: &str = "86f01afa38e7c907004d3dc01a6c76959472f10c";
 
+#[allow(clippy::too_many_arguments)]
 async fn eval_touch(
     conn: &mut ConnectionManager,
     key: &str,
+    pkey: &str,
     expected_prefix: &str,
     new_prefix: &str,
     ttl_ms: i64,
+    id: &str,
+    score: i64,
+    now_ms: i64,
 ) -> std::result::Result<i64, redis::RedisError> {
     let result = redis::cmd("EVALSHA")
         .arg(TOUCH_SHA1)
-        .arg(1)
+        .arg(2)
         .arg(key)
+        .arg(pkey)
         .arg(expected_prefix)
         .arg(new_prefix)
         .arg(ttl_ms)
+        .arg(id)
+        .arg(score)
+        .arg(now_ms)
+        .arg(PERMANENT_PRINCIPAL_SCORE)
         .query_async(conn)
         .await;
     match result {
         Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
             redis::cmd("EVAL")
                 .arg(TOUCH_LUA)
-                .arg(1)
+                .arg(2)
                 .arg(key)
+                .arg(pkey)
                 .arg(expected_prefix)
                 .arg(new_prefix)
                 .arg(ttl_ms)
+                .arg(id)
+                .arg(score)
+                .arg(now_ms)
+                .arg(PERMANENT_PRINCIPAL_SCORE)
                 .query_async(conn)
                 .await
         }
@@ -81,31 +134,52 @@ async fn eval_touch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn eval_rotate(
     conn: &mut ConnectionManager,
     old_key: &str,
     new_key: &str,
+    old_pkey: &str,
+    new_pkey: &str,
     json: &str,
     ttl_ms: i64,
+    old_id: &str,
+    new_id: &str,
+    score: i64,
+    now_ms: i64,
 ) -> std::result::Result<i64, redis::RedisError> {
     let result = redis::cmd("EVALSHA")
         .arg(ROTATE_SHA1)
-        .arg(2)
+        .arg(4)
         .arg(old_key)
         .arg(new_key)
+        .arg(old_pkey)
+        .arg(new_pkey)
         .arg(json)
         .arg(ttl_ms)
+        .arg(old_id)
+        .arg(new_id)
+        .arg(score)
+        .arg(now_ms)
+        .arg(PERMANENT_PRINCIPAL_SCORE)
         .query_async(conn)
         .await;
     match result {
         Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
             redis::cmd("EVAL")
                 .arg(ROTATE_LUA)
-                .arg(2)
+                .arg(4)
                 .arg(old_key)
                 .arg(new_key)
+                .arg(old_pkey)
+                .arg(new_pkey)
                 .arg(json)
                 .arg(ttl_ms)
+                .arg(old_id)
+                .arg(new_id)
+                .arg(score)
+                .arg(now_ms)
+                .arg(PERMANENT_PRINCIPAL_SCORE)
                 .query_async(conn)
                 .await
         }
@@ -116,33 +190,56 @@ async fn eval_rotate(
 // Maximum exact integer representable in IEEE-754 f64 (Redis ZSET score).
 const PERMANENT_PRINCIPAL_SCORE: i64 = 9_007_199_254_740_991;
 
-// Atomically update principal ZSET bindings, prune expired members, and keep
-// the index key's TTL aligned with the furthest-out member expiry.
-const PRINCIPAL_UPDATE_LUA: &str = "\
-local old_pkey = KEYS[1]\n\
-local new_pkey = KEYS[2]\n\
-local old_id = ARGV[1]\n\
-local new_id = ARGV[2]\n\
-local score = tonumber(ARGV[3])\n\
-local now_ms = tonumber(ARGV[4])\n\
-local perm_score = tonumber(ARGV[5])\n\
-if old_pkey ~= '' and old_id ~= '' then\n\
-    redis.call('ZREM', old_pkey, old_id)\n\
-end\n\
-if new_pkey ~= '' and new_id ~= '' then\n\
-    redis.call('ZADD', new_pkey, score, new_id)\n\
-    redis.call('ZREMRANGEBYSCORE', new_pkey, '-inf', now_ms)\n\
-    local top = redis.call('ZRANGE', new_pkey, -1, -1, 'WITHSCORES')\n\
-    if #top == 2 then\n\
-        local max_score = tonumber(top[2])\n\
-        if max_score >= perm_score then\n\
-            redis.call('PERSIST', new_pkey)\n\
-        else\n\
-            redis.call('PEXPIREAT', new_pkey, max_score)\n\
-        end\n\
-    end\n\
-end\n\
-return 1\n";
+// Atomically store/update/delete a non-rotating session key together with its
+// principal ZSET bindings so concurrent `destroy_principal` never races between
+// the session write and index update.
+const STORE_PRINCIPAL_LUA: &str = "\
+local ttl = tonumber(ARGV[2])
+if ttl < 0 then
+    if ARGV[3] == 'XX' then
+        if redis.call('DEL', KEYS[1]) == 0 then
+            return 0
+        end
+        if KEYS[2] ~= '' and ARGV[4] ~= '' then
+            redis.call('ZREM', KEYS[2], ARGV[4])
+        end
+        return 1
+    else
+        if redis.call('EXISTS', KEYS[1]) == 1 then
+            return 0
+        end
+        return 1
+    end
+end
+local ok
+if ttl > 0 then
+    ok = redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl, ARGV[3])
+else
+    ok = redis.call('SET', KEYS[1], ARGV[1], ARGV[3])
+end
+if not ok then
+    return 0
+end
+if KEYS[2] ~= '' and ARGV[4] ~= '' then
+    redis.call('ZREM', KEYS[2], ARGV[4])
+end
+if KEYS[3] ~= '' and ARGV[4] ~= '' then
+    local score = tonumber(ARGV[5])
+    local now_ms = tonumber(ARGV[6])
+    local perm_score = tonumber(ARGV[7])
+    redis.call('ZADD', KEYS[3], score, ARGV[4])
+    redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now_ms)
+    local top = redis.call('ZRANGE', KEYS[3], -1, -1, 'WITHSCORES')
+    if #top == 2 then
+        local max_score = tonumber(top[2])
+        if max_score >= perm_score then
+            redis.call('PERSIST', KEYS[3])
+        else
+            redis.call('PEXPIREAT', KEYS[3], max_score)
+        end
+    end
+end
+return 1";
 
 // Atomically prune expired members, pop up to ARGV[2] live IDs from the
 // principal ZSET, and UNLINK their session keys without removing concurrent
@@ -182,22 +279,29 @@ fn principal_score(expiry: Option<time::OffsetDateTime>) -> i64 {
     }
 }
 
-async fn eval_principal_update(
+#[allow(clippy::too_many_arguments)]
+async fn eval_store_with_principal(
     conn: &mut ConnectionManager,
+    key: &str,
     old_pkey: &str,
     new_pkey: &str,
-    old_id: &str,
-    new_id: &str,
+    json: &str,
+    ttl_ms: i64,
+    mode: &str,
+    id: &str,
     score: i64,
     now_ms: i64,
 ) -> std::result::Result<i64, redis::RedisError> {
     redis::cmd("EVAL")
-        .arg(PRINCIPAL_UPDATE_LUA)
-        .arg(2)
+        .arg(STORE_PRINCIPAL_LUA)
+        .arg(3)
+        .arg(key)
         .arg(old_pkey)
         .arg(new_pkey)
-        .arg(old_id)
-        .arg(new_id)
+        .arg(json)
+        .arg(ttl_ms)
+        .arg(mode)
+        .arg(id)
         .arg(score)
         .arg(now_ms)
         .arg(PERMANENT_PRINCIPAL_SCORE)
@@ -404,12 +508,28 @@ impl SessionStore for RedisStore {
                 },
                 None => 0,
             };
+            let old_pkey = captured
+                .previous_principal
+                .as_deref()
+                .map(|p| self.principal_key(p))
+                .unwrap_or_default();
+            let new_pkey = captured
+                .principal
+                .as_deref()
+                .map(|p| self.principal_key(p))
+                .unwrap_or_default();
             let rotated = eval_rotate(
                 &mut conn,
                 &self.key(old_id),
                 &self.key(&id),
+                &old_pkey,
+                &new_pkey,
                 &captured.json,
                 ttl,
+                old_id,
+                &id,
+                principal_score(captured.expiry),
+                now_unix_millis(),
             )
             .await?;
             if rotated == 0 {
@@ -420,18 +540,68 @@ impl SessionStore for RedisStore {
                     write.confirm_removed();
                     return Err(error);
                 }
-                if let Some(old_principal) = captured.previous_principal.as_deref() {
-                    let old_pkey = self.principal_key(old_principal);
-                    let _ = eval_principal_update(
-                        &mut conn,
-                        &old_pkey,
-                        "",
-                        old_id,
-                        "",
-                        0,
-                        now_unix_millis(),
-                    )
-                    .await?;
+                session.acknowledge_revision(captured.revision);
+                return Ok(None);
+            }
+            if let Err(error) = write.finish() {
+                write.require_cleanup();
+                let _: () = conn.del(self.key(&id)).await?;
+                if !new_pkey.is_empty() {
+                    let _: usize = conn.zrem(&new_pkey, &id).await?;
+                }
+                write.confirm_removed();
+                return Err(error);
+            }
+            session.mark_persisted();
+            session.acknowledge_revision(captured.revision);
+            return Ok(session.into_cookie_value());
+        }
+        let ttl = captured.expires_in();
+        let has_principal = captured.previous_principal.is_some() || captured.principal.is_some();
+        if has_principal {
+            let ttl_ms = match captured.expiry {
+                Some(_) => match ttl {
+                    Some(ttl) => i64::try_from(ttl_millis(ttl)?)?,
+                    None => -1,
+                },
+                None => 0,
+            };
+            let old_pkey = captured
+                .previous_principal
+                .as_deref()
+                .filter(|old| ttl_ms < 0 || Some(*old) != captured.principal.as_deref())
+                .map(|p| self.principal_key(p))
+                .unwrap_or_default();
+            let new_pkey = if ttl_ms < 0 {
+                String::new()
+            } else {
+                captured
+                    .principal
+                    .as_deref()
+                    .map(|p| self.principal_key(p))
+                    .unwrap_or_default()
+            };
+            let mode = if origin.is_some() { "XX" } else { "NX" };
+            let saved = eval_store_with_principal(
+                &mut conn,
+                &self.key(&id),
+                &old_pkey,
+                &new_pkey,
+                &captured.json,
+                ttl_ms,
+                mode,
+                &id,
+                principal_score(captured.expiry),
+                now_unix_millis(),
+            )
+            .await?;
+            if saved == 0 {
+                return Err(crate::SessionConflict.into());
+            }
+            if ttl_ms < 0 {
+                if let Err(error) = write.finish() {
+                    write.confirm_removed();
+                    return Err(error);
                 }
                 session.acknowledge_revision(captured.revision);
                 return Ok(None);
@@ -439,36 +609,16 @@ impl SessionStore for RedisStore {
             if let Err(error) = write.finish() {
                 write.require_cleanup();
                 let _: () = conn.del(self.key(&id)).await?;
+                if !new_pkey.is_empty() {
+                    let _: usize = conn.zrem(&new_pkey, &id).await?;
+                }
                 write.confirm_removed();
                 return Err(error);
-            }
-            if captured.previous_principal.is_some() || captured.principal.is_some() {
-                let old_pkey = captured
-                    .previous_principal
-                    .as_deref()
-                    .map(|p| self.principal_key(p))
-                    .unwrap_or_default();
-                let new_pkey = captured
-                    .principal
-                    .as_deref()
-                    .map(|p| self.principal_key(p))
-                    .unwrap_or_default();
-                let _ = eval_principal_update(
-                    &mut conn,
-                    &old_pkey,
-                    &new_pkey,
-                    old_id,
-                    &id,
-                    principal_score(captured.expiry),
-                    now_unix_millis(),
-                )
-                .await?;
             }
             session.mark_persisted();
             session.acknowledge_revision(captured.revision);
             return Ok(session.into_cookie_value());
         }
-        let ttl = captured.expires_in();
         if captured.expiry.is_some() && ttl.is_none() {
             if origin.is_some() {
                 let removed: usize = conn.del(self.key(&id)).await?;
@@ -476,19 +626,6 @@ impl SessionStore for RedisStore {
                     return Err(crate::SessionConflict.into());
                 }
                 write.finish()?;
-                if let Some(old_principal) = captured.previous_principal.as_deref() {
-                    let old_pkey = self.principal_key(old_principal);
-                    let _ = eval_principal_update(
-                        &mut conn,
-                        &old_pkey,
-                        "",
-                        &id,
-                        "",
-                        0,
-                        now_unix_millis(),
-                    )
-                    .await?;
-                }
             } else {
                 let exists: bool = conn.exists(self.key(&id)).await?;
                 if exists {
@@ -519,29 +656,6 @@ impl SessionStore for RedisStore {
             write.confirm_removed();
             return Err(error);
         }
-        if captured.previous_principal.is_some() || captured.principal.is_some() {
-            let old_pkey = captured
-                .previous_principal
-                .as_deref()
-                .filter(|old| Some(*old) != captured.principal.as_deref())
-                .map(|p| self.principal_key(p))
-                .unwrap_or_default();
-            let new_pkey = captured
-                .principal
-                .as_deref()
-                .map(|p| self.principal_key(p))
-                .unwrap_or_default();
-            let _ = eval_principal_update(
-                &mut conn,
-                &old_pkey,
-                &new_pkey,
-                &id,
-                &id,
-                principal_score(captured.expiry),
-                now_unix_millis(),
-            )
-            .await?;
-        }
         session.mark_persisted();
         session.acknowledge_revision(captured.revision);
         Ok(session.into_cookie_value())
@@ -553,9 +667,11 @@ impl SessionStore for RedisStore {
         };
         let id = touch.id.clone();
         tracing::debug!("touching session by id `{}`", id);
-        let principal = session
+        let pkey = session
             .persisted_principal()
-            .or_else(|| session.principal());
+            .or_else(|| session.principal())
+            .map(|p| self.principal_key(&p))
+            .unwrap_or_default();
         let origin = touch.origin.clone();
         let ttl = match touch.expiry {
             Some(_) => match touch.expires_in() {
@@ -573,9 +689,13 @@ impl SessionStore for RedisStore {
         let touched = eval_touch(
             &mut conn,
             &self.key(&id),
+            &pkey,
             &expected_prefix,
             &new_prefix,
             ttl,
+            &id,
+            principal_score(touch.expiry),
+            now_unix_millis(),
         )
         .await?;
         match touched {
@@ -592,31 +712,16 @@ impl SessionStore for RedisStore {
                 write.confirm_removed();
                 return Err(error);
             }
-            if let Some(principal) = principal {
-                let pkey = self.principal_key(&principal);
-                let _ = eval_principal_update(&mut conn, &pkey, "", &id, "", 0, now_unix_millis())
-                    .await?;
-            }
             return Ok(None);
         }
         if let Err(error) = write.finish() {
             write.require_cleanup();
             let _: () = conn.del(self.key(&id)).await?;
+            if !pkey.is_empty() {
+                let _: usize = conn.zrem(&pkey, &id).await?;
+            }
             write.confirm_removed();
             return Err(error);
-        }
-        if let Some(principal) = principal {
-            let pkey = self.principal_key(&principal);
-            let _ = eval_principal_update(
-                &mut conn,
-                "",
-                &pkey,
-                "",
-                &id,
-                principal_score(touch.expiry),
-                now_unix_millis(),
-            )
-            .await?;
         }
         session.mark_persisted();
         Ok(session.into_cookie_value())
@@ -759,8 +864,8 @@ mod tests {
         fn exec_rotate(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
             let old_key = &args[3];
             let new_key = &args[4];
-            let payload = &args[5];
-            let ttl: i64 = std::str::from_utf8(&args[6]).unwrap().parse().unwrap();
+            let payload = &args[7];
+            let ttl: i64 = std::str::from_utf8(&args[8]).unwrap().parse().unwrap();
             if !state.kv.contains_key(old_key) || state.kv.contains_key(new_key) {
                 return b":0\r\n";
             }
@@ -773,9 +878,9 @@ mod tests {
 
         fn exec_touch(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
             let key = &args[3];
-            let expected_prefix = &args[4];
-            let new_prefix = &args[5];
-            let ttl: i64 = std::str::from_utf8(&args[6]).unwrap().parse().unwrap();
+            let expected_prefix = &args[5];
+            let new_prefix = &args[6];
+            let ttl: i64 = std::str::from_utf8(&args[7]).unwrap().parse().unwrap();
             let Some(raw) = state.kv.get(key) else {
                 return b":0\r\n";
             };
