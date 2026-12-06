@@ -11,13 +11,13 @@ const MAX_BINARY_LEN: usize = MAX_VALUE_LEN / 4 * 3;
 /// This type does **not** sign, authenticate, or encrypt its output. Clients
 /// can forge every field, including identity, privileges, and expiry, unless
 /// the middleware authenticates the entire value before calling `load_session`.
-/// Use [`crate::SignedCookieStore`] or `EncryptedCookieStore` when the
+/// Use `SignedCookieStore` or `EncryptedCookieStore` when the
 /// middleware does not provide this protection. Keeping this codec separate
 /// supports middleware such as Salvo's session handler, which signs cookie
 /// values itself.
 ///
 /// Data is serialized with [`postcard`] and Base64 into at most 3,800 encoded
-/// bytes (matching [`crate::SignedCookieStore`]), rejecting oversized sessions
+/// bytes (matching `SignedCookieStore`), rejecting oversized sessions
 /// explicitly instead of allowing browsers to silently drop >4 KB cookies.
 /// Contents remain readable by the client; do not store secrets or confidential
 /// personal data. Middleware must still budget for cookie names, attributes,

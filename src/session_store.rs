@@ -58,8 +58,9 @@ impl StoreCapabilities {
 /// A synchronous, stateless codec that serializes sessions directly into cookie
 /// values without server-side storage or revocation state.
 ///
-/// Implemented by [`crate::CookieStore`], [`crate::SignedCookieStore`], and
-/// (with the `encrypted-cookie` feature) `EncryptedCookieStore`. Callers using
+/// Implemented by [`crate::CookieStore`], (with the default `signed-cookie`
+/// feature) `SignedCookieStore`, and (with the `encrypted-cookie` feature)
+/// `EncryptedCookieStore`. Callers using
 /// a client-side codec directly can avoid async future boxing and the no-op
 /// `destroy_session`/`clear_store` methods on [`SessionStore`].
 pub trait ClientSessionCodec {

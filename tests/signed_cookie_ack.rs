@@ -1,4 +1,6 @@
-use saysion::{CookieStore, Session, SessionStore, SignedCookieStore};
+#[cfg(feature = "signed-cookie")]
+use saysion::SignedCookieStore;
+use saysion::{CookieStore, Session, SessionStore};
 
 #[tokio::test]
 async fn unsigned_cookie_store_acknowledges_a_successfully_saved_snapshot() -> saysion::Result {
@@ -20,6 +22,7 @@ async fn unsigned_cookie_store_acknowledges_a_successfully_saved_snapshot() -> s
     Ok(())
 }
 
+#[cfg(feature = "signed-cookie")]
 #[tokio::test]
 async fn signed_cookie_store_should_acknowledge_a_successfully_saved_snapshot() -> saysion::Result {
     let mut session = Session::new();
@@ -43,6 +46,7 @@ async fn signed_cookie_store_should_acknowledge_a_successfully_saved_snapshot() 
     Ok(())
 }
 
+#[cfg(feature = "signed-cookie")]
 #[tokio::test]
 async fn failed_signed_cookie_save_keeps_the_change_pending() -> saysion::Result {
     let mut session = Session::new();
