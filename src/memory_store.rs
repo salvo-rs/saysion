@@ -342,10 +342,11 @@ impl MemoryStore {
     /// candidates; work also depends on the payload sizes of removed sessions,
     /// so this is not a wall-clock deadline.
     pub async fn cleanup_batch(&self, limit: u32) -> Result<u64> {
-        anyhow::ensure!(
-            (1..=MAX_CLEANUP_LIMIT).contains(&limit),
-            "cleanup batch size must be between 1 and {MAX_CLEANUP_LIMIT}"
-        );
+        if !(1..=MAX_CLEANUP_LIMIT).contains(&limit) {
+            return Err(crate::SessionError::invalid_input(format!(
+                "cleanup batch size must be between 1 and {MAX_CLEANUP_LIMIT}"
+            )));
+        }
         tracing::debug!("cleaning up memory store...");
         let now = time::OffsetDateTime::now_utc();
         let candidates = self.expired_candidates(now, limit as usize).await;
@@ -722,9 +723,10 @@ mod tests {
                 tokio::spawn(async move { s2.store_session(rot_b).await }),
             )
         })
-        .await?;
-        let new_a = res_a??.unwrap();
-        let new_b = res_b??.unwrap();
+        .await
+        .expect("concurrent rotations must not deadlock");
+        let new_a = res_a.expect("task A panicked")?.unwrap();
+        let new_b = res_b.expect("task B panicked")?.unwrap();
         assert!(store.load_session(new_a).await?.is_some());
         assert!(store.load_session(new_b).await?.is_some());
         assert_eq!(store.count().await, 2);

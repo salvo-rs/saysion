@@ -105,10 +105,11 @@ impl EncryptedCookieStore {
     }
 
     fn derive_cipher(bytes: &[u8]) -> Result<XChaCha20Poly1305> {
-        anyhow::ensure!(
-            bytes.len() >= 32,
-            "cookie encryption keys require at least 32 bytes"
-        );
+        if bytes.len() < 32 {
+            return Err(crate::SessionError::invalid_input(
+                "cookie encryption keys require at least 32 bytes",
+            ));
+        }
         let derived = blake3::derive_key(KDF_CONTEXT, bytes);
         Ok(XChaCha20Poly1305::new((&derived).into()))
     }
@@ -193,7 +194,16 @@ impl ClientSessionCodec for EncryptedCookieStore {
         let mut buffer = [0u8; MAX_BINARY_LEN];
         let (payload_len, revision) = {
             let (header_buf, payload_buf) = buffer.split_at_mut(HEADER_LEN);
-            let (payload, revision) = session.serialize_bounded(payload_buf)?;
+            let (payload, revision) = session.serialize_bounded(payload_buf).map_err(|error| {
+                if matches!(error, postcard::Error::SerializeBufferFull) {
+                    crate::SessionError::payload_too_large(
+                        MAX_VALUE_LEN,
+                        format!("encoded cookie session exceeds {MAX_VALUE_LEN} bytes"),
+                    )
+                } else {
+                    crate::SessionError::from(error)
+                }
+            })?;
             let len = payload.len();
             let (nonce_buf, tag_buf) = header_buf.split_at_mut(NONCE_LEN);
             rand::rng().fill_bytes(nonce_buf);
@@ -202,7 +212,7 @@ impl ClientSessionCodec for EncryptedCookieStore {
             let tag = self
                 .cipher
                 .encrypt_in_place_detached(nonce, &aad, &mut payload_buf[..len])
-                .map_err(|_| anyhow::anyhow!("session AEAD encryption failed"))?;
+                .map_err(|_| crate::SessionError::codec("session AEAD encryption failed"))?;
             tag_buf.copy_from_slice(tag.as_slice());
             (len, revision)
         };
