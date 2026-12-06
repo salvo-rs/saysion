@@ -67,12 +67,6 @@ version and source in both dependencies. A 0.4 `[patch]` alone cannot satisfy
 identities even when their version numbers match. Run `cargo tree -d` to inspect
 duplicates. Do not mix 0.2 middleware with 0.4 stores.
 
-CI runs an [actual Salvo middleware integration fixture](../tests/fixtures/salvo-compat/README.md)
-with a pinned upstream source and its dependency explicitly aligned to this
-checkout. It verifies creation, loading and destruction through SessionHandler.
-This is a development compatibility check; it does not upgrade the official
-Salvo dependency or imply that a compatible middleware release is published.
-
 ## Rejected and uncertain writes
 
 Server-side stores create records only from a fresh `Session::new()`. Loaded
