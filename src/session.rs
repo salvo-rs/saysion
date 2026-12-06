@@ -430,6 +430,27 @@ impl Session {
         });
     }
 
+    fn record_captured_write_if_absent(&self) {
+        let mut slot = self
+            .captured_write
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let shared = self.shared();
+        let data = shared
+            .data
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        *slot = Some(CapturedWrite {
+            target_id: shared.current_id().to_owned(),
+            rotation_from: data.rotation_from.clone(),
+            cookie_generation: data.cookie_generation,
+            cookie: data.cookie.clone(),
+        });
+    }
+
     /// An independent persistence snapshot; request-local clones remain shared.
     pub(crate) fn snapshot(&self) -> Self {
         #[cfg(test)]
@@ -450,6 +471,15 @@ impl Session {
     fn snapshot_values(&self, values: Arc<HashMap<String, String>>) -> Self {
         let id = self.id().to_owned();
         let expiry = self.expiry().copied();
+        self.snapshot_values_with(id, expiry, values)
+    }
+
+    fn snapshot_values_with(
+        &self,
+        id: String,
+        expiry: Option<DateTime>,
+        values: Arc<HashMap<String, String>>,
+    ) -> Self {
         let destroyed = self.is_destroyed();
         let shared = OnceLock::new();
         if !values.is_empty() || destroyed {
@@ -490,11 +520,12 @@ impl Session {
             .write()
             .unwrap_or_else(|error| error.into_inner());
         let id = shared.current_id().to_owned();
+        let expiry = shared.current_expiry();
         let values = Arc::clone(&data.values);
         let revision = SaveRevision::capture(shared, &mut data);
         self.record_captured_write(&id, &data);
         drop(data);
-        (self.snapshot_values(values), revision)
+        (self.snapshot_values_with(id, expiry, values), revision)
     }
 
     fn serialize_with<T, E>(
@@ -625,6 +656,7 @@ impl Session {
             // or cancelled network future may already have created the record.
             // Only a confirmed successful save publishes a persisted identity.
         }
+        self.record_captured_write_if_absent();
         Ok(attempt)
     }
 

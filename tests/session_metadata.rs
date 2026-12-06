@@ -139,3 +139,48 @@ async fn save_completion_uses_captured_identity_and_preserves_later_clone_edits(
     assert!(expiry_editor.needs_persist());
     Ok(())
 }
+
+#[cfg(feature = "sqlx-sqlite")]
+#[tokio::test]
+async fn touch_session_preserves_pending_rotation_and_cookie_from_sibling() -> saysion::Result {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    let store = saysion::SqlxSqliteStore::new(pool.clone());
+    store.migrate().await?;
+
+    let mut initial = Session::new();
+    initial.insert("user", "alice")?;
+    let first_cookie = store.store_session(initial).await?.unwrap();
+    let first_id = Session::id_from_cookie_value(&first_cookie)?;
+
+    let mut loaded = store.load_session(first_cookie.clone()).await?.unwrap();
+    loaded.expire_in(std::time::Duration::from_secs(300));
+    let mut sibling = loaded.clone();
+
+    // Hold the single SQLite pool connection so touch_session suspends mid-I/O.
+    let blocker = pool.acquire().await?;
+    let mut touch = Box::pin(store.touch_session(loaded));
+    let pending = poll_fn(|cx| Poll::Ready(touch.as_mut().poll(cx))).await;
+    assert!(pending.is_pending());
+
+    // Sibling rotates while touch_session is suspended awaiting SQLite I/O.
+    sibling.regenerate();
+    let second_id = sibling.id().to_owned();
+    assert_ne!(second_id, first_id);
+
+    drop(blocker);
+    // Completing touch_session must NOT emit the unpersisted second cookie or
+    // mark second_id persisted.
+    assert!(touch.await?.is_none());
+    assert!(sibling.data_changed());
+
+    let rotation_save = sibling.clone().prepare_save()?;
+    assert_eq!(rotation_save.origin(), Some(first_id.as_str()));
+    assert_eq!(rotation_save.session().id(), second_id);
+    Ok(())
+}
