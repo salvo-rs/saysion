@@ -8,7 +8,7 @@ use chacha20poly1305::{
 };
 use rand::RngCore;
 
-use crate::{Result, Session, SessionStore, async_trait};
+use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities, async_trait};
 
 const PREFIX: &str = "e1.";
 const DOMAIN: &[u8] = b"saysion:encrypted-cookie:v1:";
@@ -127,9 +127,8 @@ impl EncryptedCookieStore {
     }
 }
 
-#[async_trait]
-impl SessionStore for EncryptedCookieStore {
-    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+impl ClientSessionCodec for EncryptedCookieStore {
+    fn decode_session(&self, cookie_value: &str) -> Result<Option<Session>> {
         if cookie_value.len() > MAX_VALUE_LEN {
             return Ok(None);
         }
@@ -187,7 +186,7 @@ impl SessionStore for EncryptedCookieStore {
         Ok(session.validate())
     }
 
-    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+    fn encode_session(&self, session: Session) -> Result<Option<String>> {
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
@@ -216,6 +215,21 @@ impl SessionStore for EncryptedCookieStore {
         }
         session.acknowledge_revision(revision);
         Ok(Some(cookie))
+    }
+}
+
+#[async_trait]
+impl SessionStore for EncryptedCookieStore {
+    fn capabilities(&self) -> StoreCapabilities {
+        StoreCapabilities::CLIENT_SIDE
+    }
+
+    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+        self.decode_session(&cookie_value)
+    }
+
+    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+        self.encode_session(session)
     }
 
     async fn destroy_session(&self, _session: Session) -> Result {

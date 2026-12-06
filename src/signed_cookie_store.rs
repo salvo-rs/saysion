@@ -5,7 +5,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::{Result, Session, SessionStore, async_trait};
+use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities, async_trait};
 
 const PREFIX: &str = "s1.";
 const DOMAIN: &[u8] = b"saysion:signed-cookie:v1:";
@@ -121,9 +121,8 @@ impl SignedCookieStore {
     }
 }
 
-#[async_trait]
-impl SessionStore for SignedCookieStore {
-    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+impl ClientSessionCodec for SignedCookieStore {
+    fn decode_session(&self, cookie_value: &str) -> Result<Option<Session>> {
         if cookie_value.len() > MAX_VALUE_LEN {
             return Ok(None);
         }
@@ -152,7 +151,7 @@ impl SessionStore for SignedCookieStore {
         Ok(session.validate())
     }
 
-    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+    fn encode_session(&self, session: Session) -> Result<Option<String>> {
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
@@ -177,6 +176,21 @@ impl SessionStore for SignedCookieStore {
         }
         session.acknowledge_revision(revision);
         Ok(Some(cookie))
+    }
+}
+
+#[async_trait]
+impl SessionStore for SignedCookieStore {
+    fn capabilities(&self) -> StoreCapabilities {
+        StoreCapabilities::CLIENT_SIDE
+    }
+
+    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+        self.decode_session(&cookie_value)
+    }
+
+    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+        self.encode_session(session)
     }
 
     async fn destroy_session(&self, _session: Session) -> Result {

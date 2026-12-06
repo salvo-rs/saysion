@@ -79,7 +79,7 @@ pub use memory_store::MemoryStore;
 pub use session::Session;
 pub use session_lifecycle::{SessionDeleteGuard, SessionWriteGuard};
 pub use session_save::{SessionSave, SessionSnapshot};
-pub use session_store::{SessionConflict, SessionStore};
+pub use session_store::{ClientSessionCodec, SessionConflict, SessionStore, StoreCapabilities};
 pub use signed_cookie_store::SignedCookieStore;
 
 #[cfg(feature = "encrypted-cookie")]
