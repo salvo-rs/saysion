@@ -1190,7 +1190,7 @@ mod mysql {
                     id VARCHAR(128) PRIMARY KEY NOT NULL, \
                     expires BIGINT NULL, \
                     session TEXT CHARACTER SET utf8mb4 NOT NULL, \
-                    principal VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL\
+                    principal VARBINARY(1020) NULL\
                 ) ENGINE=InnoDB"
             );
             sqlx::query(AssertSqlSafe(sql))
@@ -1246,7 +1246,7 @@ mod mysql {
             .await?;
             if principal_col.is_none() {
                 sqlx::query(AssertSqlSafe(format!(
-                    "ALTER TABLE {table} ADD COLUMN principal VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL"
+                    "ALTER TABLE {table} ADD COLUMN principal VARBINARY(1020) NULL"
                 )))
                 .execute(guard.conn_mut())
                 .await?;
