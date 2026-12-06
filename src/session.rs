@@ -1354,15 +1354,15 @@ impl Session {
     pub fn regenerate(&mut self) {
         let (cookie_value, id) = generate_server_identity();
         let shared = self.shared();
+        let mut data = shared
+            .data
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         let origin = shared
             .persisted_id
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let mut data = shared
-            .data
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
         if let Some(origin_id) = origin.as_deref() {
             let current_id = shared
                 .id_chain
