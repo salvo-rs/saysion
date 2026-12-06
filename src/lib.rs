@@ -52,6 +52,7 @@ pub use async_trait::async_trait;
 pub type Result<T = ()> = std::result::Result<T, Error>;
 
 mod cookie_store;
+mod expired_store;
 mod memory_store;
 mod session;
 mod session_lifecycle;
@@ -73,6 +74,7 @@ mod redis_store;
 mod sqlx_store;
 
 pub use cookie_store::CookieStore;
+pub use expired_store::ExpiredSessionStore;
 pub use memory_store::MemoryStore;
 pub use session::Session;
 pub use session_lifecycle::{SessionDeleteGuard, SessionWriteGuard};
