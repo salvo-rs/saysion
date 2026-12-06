@@ -1,6 +1,9 @@
 use crate::{Result, Session, SessionStore, async_trait};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
+const MAX_VALUE_LEN: usize = 3800;
+const MAX_BINARY_LEN: usize = MAX_VALUE_LEN / 4 * 3;
+
 /// An unauthenticated codec that serializes the entire session into a cookie.
 ///
 /// # Security
@@ -8,13 +11,17 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 /// This type does **not** sign, authenticate, or encrypt its output. Clients
 /// can forge every field, including identity, privileges, and expiry, unless
 /// the middleware authenticates the entire value before calling `load_session`.
-/// Use [`crate::SignedCookieStore`] when the middleware does not provide this
-/// protection. Keeping this codec separate supports middleware such as Salvo's
-/// session handler, which signs cookie values itself.
+/// Use [`crate::SignedCookieStore`] or `EncryptedCookieStore` when the
+/// middleware does not provide this protection. Keeping this codec separate
+/// supports middleware such as Salvo's session handler, which signs cookie
+/// values itself.
 ///
-/// Data is serialized with [`postcard`] and Base64, and remains readable by the
-/// client. Do not store secrets or confidential personal data. The middleware
-/// must enforce an appropriate cookie size limit.
+/// Data is serialized with [`postcard`] and Base64 into at most 3,800 encoded
+/// bytes (matching [`crate::SignedCookieStore`]), rejecting oversized sessions
+/// explicitly instead of allowing browsers to silently drop >4 KB cookies.
+/// Contents remain readable by the client; do not store secrets or confidential
+/// personal data. Middleware must still budget for cookie names, attributes,
+/// and any outer signature.
 ///
 /// `destroy_session` and `clear_store` are no-ops. Removing a browser cookie
 /// does not revoke a copied value: it can be replayed until its authenticated
@@ -30,28 +37,83 @@ impl CookieStore {
     pub fn new() -> Self {
         Self
     }
-}
 
-#[async_trait]
-impl SessionStore for CookieStore {
-    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
-        let serialized = BASE64_STANDARD.decode(cookie_value)?;
-        let (session, rest) = postcard::take_from_bytes::<Session>(&serialized)?;
-        anyhow::ensure!(rest.is_empty(), "trailing bytes in cookie session payload");
-        Ok(session.validate())
+    /// Decode a cookie payload enforcing an explicit Base64 byte limit.
+    ///
+    /// Limits up to 3,800 bytes decode into a fixed stack buffer without heap
+    /// allocation.
+    pub fn load_with_max_len(
+        cookie_value: &str,
+        max_encoded_len: usize,
+    ) -> Result<Option<Session>> {
+        anyhow::ensure!(
+            cookie_value.len() <= max_encoded_len,
+            "encoded cookie session exceeds {max_encoded_len} bytes"
+        );
+        if max_encoded_len <= MAX_VALUE_LEN {
+            let mut decoded = [0_u8; MAX_BINARY_LEN];
+            let len = BASE64_STANDARD
+                .decode_slice(cookie_value, &mut decoded)
+                .map_err(|error| match error {
+                    base64::DecodeSliceError::DecodeError(error) => anyhow::Error::from(error),
+                    base64::DecodeSliceError::OutputSliceTooSmall => {
+                        anyhow::anyhow!("decoded cookie session exceeds {MAX_BINARY_LEN} bytes")
+                    }
+                })?;
+            let (session, rest) = postcard::take_from_bytes::<Session>(&decoded[..len])?;
+            anyhow::ensure!(rest.is_empty(), "trailing bytes in cookie session payload");
+            Ok(session.validate())
+        } else {
+            let serialized = BASE64_STANDARD.decode(cookie_value)?;
+            let (session, rest) = postcard::take_from_bytes::<Session>(&serialized)?;
+            anyhow::ensure!(rest.is_empty(), "trailing bytes in cookie session payload");
+            Ok(session.validate())
+        }
     }
 
-    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+    /// Encode a session enforcing an explicit Base64 byte limit.
+    ///
+    /// Limits up to 3,800 bytes serialize into a fixed stack buffer; larger
+    /// explicit budgets (for non-browser transports) use heap serialization
+    /// and verify the encoded size before acknowledging changes.
+    pub fn store_with_max_len(session: Session, max_encoded_len: usize) -> Result<Option<String>> {
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
-        let (serialized, revision) = session.serialize_postcard()?;
-        let cookie = BASE64_STANDARD.encode(serialized);
+        let max_binary_len = max_encoded_len / 4 * 3;
+        let (cookie, revision) = if max_binary_len <= MAX_BINARY_LEN {
+            let mut buffer = [0_u8; MAX_BINARY_LEN];
+            let (serialized, revision) = session
+                .serialize_bounded(&mut buffer[..max_binary_len])
+                .map_err(|error| {
+                anyhow::anyhow!("cookie session serialization failed: {error}")
+            })?;
+            (BASE64_STANDARD.encode(&*serialized), revision)
+        } else {
+            let (serialized, revision) = session.serialize_postcard()?;
+            let encoded = BASE64_STANDARD.encode(&serialized);
+            anyhow::ensure!(
+                encoded.len() <= max_encoded_len,
+                "encoded cookie session exceeds {max_encoded_len} bytes"
+            );
+            (encoded, revision)
+        };
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
         session.acknowledge_revision(revision);
         Ok(Some(cookie))
+    }
+}
+
+#[async_trait]
+impl SessionStore for CookieStore {
+    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+        Self::load_with_max_len(&cookie_value, MAX_VALUE_LEN)
+    }
+
+    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+        Self::store_with_max_len(session, MAX_VALUE_LEN)
     }
 
     async fn destroy_session(&self, _session: Session) -> Result {
@@ -157,6 +219,31 @@ mod tests {
         bytes.push(0);
         let with_trailing = BASE64_STANDARD.encode(bytes);
         assert!(store.load_session(with_trailing).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_sessions_on_store_and_load_without_acknowledging() -> Result {
+        let store = CookieStore::new();
+        let mut oversized = Session::new();
+        oversized.insert("blob", "x".repeat(MAX_BINARY_LEN))?;
+        let observer = oversized.clone();
+        assert!(store.store_session(oversized).await.is_err());
+        assert!(
+            observer.data_changed(),
+            "rejected oversized save must keep session marked dirty"
+        );
+
+        let oversized_cookie = "A".repeat(MAX_VALUE_LEN + 4);
+        assert!(store.load_session(oversized_cookie).await.is_err());
+
+        // Custom larger transport limits still work explicitly via *_with_max_len.
+        let encoded_large = CookieStore::store_with_max_len(observer, 8_192)?.unwrap();
+        let loaded_large = CookieStore::load_with_max_len(&encoded_large, 8_192)?.unwrap();
+        assert_eq!(
+            loaded_large.get::<String>("blob").unwrap().len(),
+            MAX_BINARY_LEN
+        );
         Ok(())
     }
 }
