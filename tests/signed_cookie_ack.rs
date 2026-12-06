@@ -50,7 +50,7 @@ async fn signed_cookie_store_should_acknowledge_a_successfully_saved_snapshot() 
 #[tokio::test]
 async fn failed_signed_cookie_save_keeps_the_change_pending() -> saysion::Result {
     let mut session = Session::new();
-    session.insert_raw("large", "A".repeat(4_000));
+    session.insert("large", "A".repeat(4_000))?;
     let observer = session.clone();
     assert!(
         SignedCookieStore::new([42; 32])?

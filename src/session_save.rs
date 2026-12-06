@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::session::RawJson;
 use crate::{Result, Session, SessionConflict};
 
 /// The immutable serialized representation captured for a server-side save.
@@ -12,7 +13,7 @@ use crate::{Result, Session, SessionConflict};
 pub struct SessionSnapshot {
     id: String,
     expiry: Option<time::OffsetDateTime>,
-    data: Arc<HashMap<String, String>>,
+    data: Arc<HashMap<String, RawJson>>,
 }
 
 impl std::fmt::Debug for SessionSnapshot {
@@ -27,7 +28,7 @@ impl SessionSnapshot {
     pub(crate) fn new(
         id: String,
         expiry: Option<time::OffsetDateTime>,
-        data: Arc<HashMap<String, String>>,
+        data: Arc<HashMap<String, RawJson>>,
     ) -> Self {
         Self { id, expiry, data }
     }
@@ -44,7 +45,7 @@ impl SessionSnapshot {
 
     /// Read a captured raw JSON value without acquiring a session lock.
     pub fn get_raw(&self, key: &str) -> Option<&str> {
-        self.data.get(key).map(String::as_str)
+        self.data.get(key).map(RawJson::as_str)
     }
 
     /// Serialize this snapshot to JSON in the wire format expected by [`Session`].

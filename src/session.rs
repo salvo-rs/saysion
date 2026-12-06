@@ -67,10 +67,62 @@ impl<T> AppendChain<T> {
 }
 
 // Revisions and outgoing-cookie state share the map's lock so snapshots and
+/// A validated JSON value stored without double-escaping.
+///
+/// In human-readable formats (such as JSON for Redis, MongoDB, and SQLx
+/// backends), this serializes directly via `serde_json::value::RawValue` so
+/// nested objects/arrays are embedded verbatim without escaping inner quotes.
+/// In non-human-readable formats (such as `postcard` for client cookies), it
+/// serializes as a raw JSON string slice.
+#[derive(Debug, Clone)]
+pub(crate) struct RawJson(Box<serde_json::value::RawValue>);
+
+impl PartialEq for RawJson {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Eq for RawJson {}
+
+impl RawJson {
+    pub(crate) fn from_string(value: String) -> Result<Self, serde_json::Error> {
+        serde_json::value::RawValue::from_string(value).map(Self)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.get()
+    }
+}
+
+impl Serialize for RawJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            self.0.serialize(serializer)
+        } else {
+            serializer.serialize_str(self.0.get())
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RawJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+            Ok(Self(raw))
+        } else {
+            let s = String::deserialize(deserializer)?;
+            let raw =
+                serde_json::value::RawValue::from_string(s).map_err(serde::de::Error::custom)?;
+            Ok(Self(raw))
+        }
+    }
+}
+
 // request-local clones observe one consistent lineage.
 #[derive(Default, Debug)]
 struct SessionData {
-    values: Arc<HashMap<String, String>>,
+    values: Arc<HashMap<String, RawJson>>,
     cookie: OutgoingCookie,
     cookie_generation: u64,
     rotation_from: Option<String>,
@@ -138,14 +190,14 @@ enum OutgoingCookie {
 struct WireSession<'a> {
     id: &'a str,
     expiry: Option<DateTime>,
-    data: &'a HashMap<String, String>,
+    data: &'a HashMap<String, RawJson>,
 }
 
 #[derive(Deserialize)]
 struct OwnedWireSession {
     id: String,
     expiry: Option<DateTime>,
-    data: HashMap<String, String>,
+    data: HashMap<String, RawJson>,
 }
 
 /// One captured save's acknowledgement and cancellation bookkeeping.
@@ -520,7 +572,7 @@ impl Session {
         self.snapshot_values(values)
     }
 
-    fn snapshot_values(&self, values: Arc<HashMap<String, String>>) -> Self {
+    fn snapshot_values(&self, values: Arc<HashMap<String, RawJson>>) -> Self {
         let id = self.id().to_owned();
         let expiry = self.expiry().copied();
         self.snapshot_values_with(id, expiry, values)
@@ -530,7 +582,7 @@ impl Session {
         &self,
         id: String,
         expiry: Option<DateTime>,
-        values: Arc<HashMap<String, String>>,
+        values: Arc<HashMap<String, RawJson>>,
     ) -> Self {
         let destroyed = self.is_destroyed();
         let shared = OnceLock::new();
@@ -1148,33 +1200,39 @@ impl Session {
     /// # }
     /// ```
     pub fn insert(&mut self, key: &str, value: impl Serialize) -> Result<(), serde_json::Error> {
-        self.insert_raw(key, serde_json::to_string(&value)?);
-        Ok(())
+        self.insert_raw(key, serde_json::to_string(&value)?)
     }
 
-    /// inserts a string into the session hashmap
+    /// Inserts a pre-serialized JSON value into the session hashmap.
+    ///
+    /// Returns an error if `value` is not valid JSON. Validating JSON at
+    /// insertion time allows server-side JSON stores to embed session values
+    /// verbatim without double-escaping inner quotes.
     ///
     /// # Example
     ///
     /// ```rust
     /// # use saysion::Session;
-    /// # fn main() {
+    /// # fn main() -> saysion::Result {
     /// let mut session = Session::new();
-    /// session.insert_raw("ten", "10".to_string());
+    /// session.insert_raw("ten", "10".to_string())?;
     /// let ten: usize = session.get("ten").unwrap();
     /// assert_eq!(ten, 10);
+    /// # Ok(())
     /// # }
     /// ```
-    pub fn insert_raw(&mut self, key: &str, value: String) {
+    pub fn insert_raw(&mut self, key: &str, value: String) -> Result<(), serde_json::Error> {
+        let raw = RawJson::from_string(value)?;
         let mut data = self
             .shared()
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        if data.values.get(key) != Some(&value) {
-            Arc::make_mut(&mut data.values).insert(key.to_string(), value);
+        if data.values.get(key) != Some(&raw) {
+            Arc::make_mut(&mut data.values).insert(key.to_string(), raw);
             data.revision = data.revision.wrapping_add(1);
         }
+        Ok(())
     }
 
     /// Deserializes a value of type `T` from the session, distinguishing a
@@ -1202,7 +1260,7 @@ impl Session {
         };
         // User-defined Deserialize implementations may reenter this session.
         // Keep only the string copy inside the critical section.
-        let Some(string) = ({
+        let Some(raw) = ({
             let data = shared
                 .data
                 .read()
@@ -1211,7 +1269,7 @@ impl Session {
         }) else {
             return Ok(None);
         };
-        serde_json::from_str(&string).map(Some)
+        serde_json::from_str(raw.as_str()).map(Some)
     }
 
     /// deserializes a type T out of the session hashmap
@@ -1251,7 +1309,7 @@ impl Session {
             .data
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        data.values.get(key).cloned()
+        data.values.get(key).map(|raw| raw.as_str().to_owned())
     }
 
     /// removes an entry from the session hashmap
@@ -1825,19 +1883,17 @@ mod read_tests {
     fn ordinary_and_failed_reads_preserve_values_and_change_tracking() -> crate::Result {
         let mut session = Session::new();
         session.insert("numbers", vec![1_u64, 2, 3])?;
-        session.insert_raw("malformed", "{".to_string());
+        assert!(session.insert_raw("malformed", "{".to_string()).is_err());
         session.reset_data_changed();
 
         assert_eq!(session.get::<Vec<u64>>("numbers"), Some(vec![1, 2, 3]));
         assert_eq!(session.try_get::<Vec<u64>>("numbers")?, Some(vec![1, 2, 3]));
         assert_eq!(session.get::<u64>("numbers"), None);
         assert!(session.try_get::<u64>("numbers").is_err());
-        assert_eq!(session.get::<serde_json::Value>("malformed"), None);
-        assert!(session.try_get::<serde_json::Value>("malformed").is_err());
         assert_eq!(session.get::<u64>("missing"), None);
         assert_eq!(session.try_get::<u64>("missing")?, None);
         assert_eq!(session.get_raw("numbers").as_deref(), Some("[1,2,3]"));
-        assert_eq!(session.get_raw("malformed").as_deref(), Some("{"));
+        assert_eq!(session.get_raw("malformed"), None);
         assert!(!session.data_changed());
         Ok(())
     }

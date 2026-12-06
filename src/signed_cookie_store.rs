@@ -213,13 +213,13 @@ mod tests {
         let mut session = Session::new();
         let mut largest = 0;
         for len in MAX_BINARY_LEN - 128..MAX_BINARY_LEN {
-            session.insert_raw("large", "A".repeat(len));
+            session.insert("large", "A".repeat(len))?;
             if postcard::to_stdvec(&session)?.len() <= MAX_BINARY_LEN - TAG_LEN {
                 largest = len;
             }
         }
         assert!(largest > 0);
-        session.insert_raw("large", "A".repeat(largest));
+        session.insert("large", "A".repeat(largest))?;
         let payload = postcard::to_stdvec(&session)?;
         let tag = SignedCookieStore::mac(&store.signing_key, None, &payload)
             .finalize()
@@ -235,7 +235,7 @@ mod tests {
         assert!(store.load_session(cookie).await?.is_some());
         assert!(!session.data_changed());
 
-        session.insert_raw("large", "A".repeat(largest + 1));
+        session.insert("large", "A".repeat(largest + 1))?;
         assert!(store.store_session(session.clone()).await.is_err());
         assert!(session.data_changed());
         Ok(())
@@ -319,7 +319,7 @@ mod tests {
                 .is_none()
         );
         let mut large = Session::new();
-        large.insert_raw("large", "A".repeat(MAX_VALUE_LEN));
+        large.insert("large", "A".repeat(MAX_VALUE_LEN))?;
         assert!(store.store_session(large).await.is_err());
 
         for payload in [&b"invalid postcard"[..], &b""[..]] {

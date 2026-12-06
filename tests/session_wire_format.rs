@@ -4,7 +4,14 @@ use saysion::Session;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
-struct LegacySession {
+struct JsonWireSession {
+    id: String,
+    expiry: Option<time::OffsetDateTime>,
+    data: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PostcardWireSession {
     id: String,
     expiry: Option<time::OffsetDateTime>,
     data: HashMap<String, String>,
@@ -17,15 +24,19 @@ fn revision_bookkeeping_preserves_json_and_postcard_wire_formats() -> saysion::R
     assert!(session.data_changed());
 
     let json = serde_json::to_string(&session)?;
-    let legacy: LegacySession = serde_json::from_str(&json)?;
-    assert_eq!(legacy.data.get("value").map(String::as_str), Some("42"));
-    let loaded: Session = serde_json::from_str(&serde_json::to_string(&legacy)?)?;
+    let wire_json: JsonWireSession = serde_json::from_str(&json)?;
+    assert_eq!(wire_json.data.get("value"), Some(&serde_json::json!(42)));
+    let loaded: Session = serde_json::from_str(&serde_json::to_string(&wire_json)?)?;
     assert!(!loaded.data_changed());
     assert_eq!(loaded.get::<u64>("value"), Some(42));
 
     let bytes = postcard::to_stdvec(&session)?;
-    let legacy: LegacySession = postcard::from_bytes(&bytes)?;
-    let loaded: Session = postcard::from_bytes(&postcard::to_stdvec(&legacy)?)?;
+    let wire_postcard: PostcardWireSession = postcard::from_bytes(&bytes)?;
+    assert_eq!(
+        wire_postcard.data.get("value").map(String::as_str),
+        Some("42")
+    );
+    let loaded: Session = postcard::from_bytes(&postcard::to_stdvec(&wire_postcard)?)?;
     assert_eq!(loaded.id(), session.id());
     assert_eq!(loaded.get::<u64>("value"), Some(42));
     assert!(!loaded.data_changed());

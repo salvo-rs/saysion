@@ -344,7 +344,7 @@ mod tests {
 
         //Oversized payload rejected before allocation.
         let mut huge = Session::new();
-        huge.insert_raw("big", "X".repeat(MAX_VALUE_LEN));
+        huge.insert("big", "X".repeat(MAX_VALUE_LEN))?;
         assert!(store.store_session(huge).await.is_err());
 
         // Key strength and Debug redaction.
