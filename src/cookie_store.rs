@@ -1,4 +1,4 @@
-use crate::{Result, Session, SessionStore, async_trait};
+use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities, async_trait};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
 const MAX_VALUE_LEN: usize = 3800;
@@ -106,14 +106,28 @@ impl CookieStore {
     }
 }
 
+impl ClientSessionCodec for CookieStore {
+    fn decode_session(&self, cookie_value: &str) -> Result<Option<Session>> {
+        Self::load_with_max_len(cookie_value, MAX_VALUE_LEN)
+    }
+
+    fn encode_session(&self, session: Session) -> Result<Option<String>> {
+        Self::store_with_max_len(session, MAX_VALUE_LEN)
+    }
+}
+
 #[async_trait]
 impl SessionStore for CookieStore {
+    fn capabilities(&self) -> StoreCapabilities {
+        StoreCapabilities::CLIENT_SIDE
+    }
+
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
-        Self::load_with_max_len(&cookie_value, MAX_VALUE_LEN)
+        self.decode_session(&cookie_value)
     }
 
     async fn store_session(&self, session: Session) -> Result<Option<String>> {
-        Self::store_with_max_len(session, MAX_VALUE_LEN)
+        self.encode_session(session)
     }
 
     async fn destroy_session(&self, _session: Session) -> Result {

@@ -14,6 +14,64 @@ impl std::fmt::Display for SessionConflict {
 
 impl std::error::Error for SessionConflict {}
 
+/// Capability flags describing a [`SessionStore`]'s operational semantics.
+///
+/// Middleware and application code can inspect [`SessionStore::capabilities`]
+/// to distinguish stateful server-side stores (where `destroy_session` and
+/// `clear_store` revoke sessions server-side) from stateless client-side cookie
+/// codecs (where those operations are no-ops).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoreCapabilities {
+    /// Whether `destroy_session` revokes the session server-side so copied
+    /// cookies can no longer be replayed.
+    pub server_side_revocation: bool,
+    /// Whether `clear_store` invalidates all active sessions in the backend.
+    pub supports_clear_store: bool,
+}
+
+impl StoreCapabilities {
+    /// Capabilities for a stateful server-side store.
+    pub const SERVER_SIDE: Self = Self {
+        server_side_revocation: true,
+        supports_clear_store: true,
+    };
+
+    /// Capabilities for a stateless client-side cookie codec where
+    /// `destroy_session` and `clear_store` are no-ops.
+    pub const CLIENT_SIDE: Self = Self {
+        server_side_revocation: false,
+        supports_clear_store: false,
+    };
+
+    /// Returns `true` when this store enforces server-side revocation.
+    pub const fn is_server_side(&self) -> bool {
+        self.server_side_revocation
+    }
+
+    /// Returns `true` when this store is a stateless client-side cookie codec.
+    pub const fn is_client_side(&self) -> bool {
+        !self.server_side_revocation && !self.supports_clear_store
+    }
+}
+
+/// A synchronous, stateless codec that serializes sessions directly into cookie
+/// values without server-side storage or revocation state.
+///
+/// Implemented by [`crate::CookieStore`], [`crate::SignedCookieStore`], and
+/// (with the `encrypted-cookie` feature) `EncryptedCookieStore`. Callers using
+/// a client-side codec directly can avoid async future boxing and the no-op
+/// `destroy_session`/`clear_store` methods on [`SessionStore`].
+pub trait ClientSessionCodec {
+    /// Decode and validate a session from a cookie value.
+    fn decode_session(&self, cookie_value: &str) -> Result<Option<Session>>;
+
+    /// Encode a session into a cookie value.
+    ///
+    /// Returns [`SessionConflict`] if the session has been locally destroyed.
+    fn encode_session(&self, session: Session) -> Result<Option<String>>;
+}
+
 /// An async session backend.
 ///
 /// External server-side stores can use [`Session::validate_loaded`] after a
@@ -37,6 +95,14 @@ impl std::error::Error for SessionConflict {}
 /// guarantee. Applications needing one must track a separate maximum lifetime.
 #[async_trait]
 pub trait SessionStore {
+    /// Returns the operational capabilities of this store.
+    ///
+    /// Defaults to [`StoreCapabilities::SERVER_SIDE`]. Stateless client-side
+    /// cookie stores override this to return [`StoreCapabilities::CLIENT_SIDE`].
+    fn capabilities(&self) -> StoreCapabilities {
+        StoreCapabilities::SERVER_SIDE
+    }
+
     /// Get a session from the storage backend.
     ///
     /// The input is expected to be the value of an identifying
