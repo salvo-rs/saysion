@@ -1,13 +1,13 @@
 # Saysion Session Stores
 
-> This guide describes **saysion 0.5.0**, requiring **Rust 1.95 or newer**.
-> Use the crates.io dependency below. See the [migration guide](../migration-0.5.md).
+> This guide describes **saysion 0.6.0**, requiring **Rust 1.95 or newer**.
+> Use the crates.io dependency below. See the [migration guide](../migration-0.6.md).
 
 Saysion ships with several pluggable session stores. Most are gated
 behind cargo features so you only pull in the dependencies you need.
 
 Middleware and applications must use the same saysion version and source.
-See the [0.5 migration guide](../migration-0.5.md) before upgrading custom stores.
+See the [0.6 migration guide](../migration-0.6.md) before upgrading custom stores.
 
 | Store               | Feature flag     | Backend          |
 |---------------------|------------------|------------------|
@@ -89,7 +89,7 @@ the HTTP middleware.
 
 ```toml
 [dependencies]
-saysion = { version = "0.5", features = ["redis"] }
+saysion = { version = "0.6", features = ["redis"] }
 ```
 
 ```rust
@@ -155,7 +155,7 @@ database. See the [Redis SCAN documentation](https://redis.io/docs/latest/comman
 
 ```toml
 [dependencies]
-saysion = { version = "0.5", features = ["mongodb"] }
+saysion = { version = "0.6", features = ["mongodb"] }
 ```
 
 ```rust
@@ -196,7 +196,7 @@ Pick the feature(s) for the database(s) you actually use:
 
 ```toml
 [dependencies]
-saysion = { version = "0.5", features = ["sqlx-postgres"] }
+saysion = { version = "0.6", features = ["sqlx-postgres"] }
 # or "sqlx-sqlite", "sqlx-mysql" — multiple are allowed
 ```
 

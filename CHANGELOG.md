@@ -1,16 +1,41 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-12
 
 ### Breaking changes
 
+- Custom `SessionStore` implementations must declare `capabilities()` explicitly.
+  Stateful stores must implement both deletion operations before reporting
+  `StoreCapabilities::SERVER_SIDE`. (#82)
+- Stateless cookie stores return `SessionError::UnsupportedOperation` from
+  `destroy_session` and `clear_store`, replacing successful no-ops. Expire the
+  browser cookie on logout; copied cookies remain valid until expiry. (#82)
+- Removed the `SessionStore` implementation for `Box<dyn DynSessionStore>`.
+  Use `Arc<dyn DynSessionStore>` for generic store APIs and convert existing
+  boxes with `Arc::from(boxed)`. (#82)
 - `Session::id()` now returns a `String`. Pass `&session.id()` when a
-  function takes `&str`. For a longer-lived borrow, store the ID in a local.
+  function takes `&str`. For a longer-lived borrow, store the ID in a local. (#84)
 - `Session::expiry()` now returns `Option<time::OffsetDateTime>`. Remove
   `.copied()` or dereferences of its result. Both accessors capture the
   current value. A sibling handle can update its session without changing
   a previously returned value. Immutable `SessionSnapshot` accessors and
-  persisted formats are unchanged.
+  persisted formats are unchanged. (#84)
+
+### Correctness and performance
+
+- Capture server-side save identity, values, and revision and run local encoding
+  checks before claiming first-insert authority. A rejected local preflight can
+  be retried; a remote write with an uncertain outcome still consumes authority.
+  Preserve the MySQL payload-size check before claiming an insert attempt. (#83)
+- Replace append-only identity and expiry histories with current owned metadata.
+  Repeated rotations and expiry changes no longer retain every previous value
+  or walk the history. Capture metadata and values under one lock, and retain
+  the outgoing cookie needed by each in-flight save. (#84)
+
+The minimum supported Rust version remains 1.95. See the
+[0.6 migration guide](docs/migration-0.6.md).
+
+Full changes: https://github.com/salvo-rs/saysion/compare/v0.5.0...v0.6.0
 
 ## 0.5.0 — 2026-12-06
 
