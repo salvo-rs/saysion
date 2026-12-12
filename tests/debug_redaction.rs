@@ -4,7 +4,7 @@ use saysion::{MemoryStore, Session, SessionStore};
 fn session_debug_redacts_tokens_identifiers_and_data() -> saysion::Result {
     let mut session = Session::new();
     session.insert("private-session-key", "confidential-profile-value")?;
-    let id = session.id().to_owned();
+    let id = session.id();
     // Supply a known token without consuming the session to inspect both
     // ordinary and alternate Debug formatting.
     session.set_cookie_value("secret-cookie-token".to_string());
@@ -25,7 +25,7 @@ async fn memory_store_debug_never_traverses_stored_sessions() -> saysion::Result
     let store = MemoryStore::new();
     let mut session = Session::new();
     session.insert("private-session-key", "confidential-profile-value")?;
-    let id = session.id().to_owned();
+    let id = session.id();
     let cookie = store.store_session(session).await?.unwrap();
 
     for output in [format!("{store:?}"), format!("{store:#?}")] {

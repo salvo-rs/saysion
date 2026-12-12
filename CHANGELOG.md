@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- `Session::id()` now returns a `String`. Pass `&session.id()` when a
+  function takes `&str`. For a longer-lived borrow, store the ID in a local.
+- `Session::expiry()` now returns `Option<time::OffsetDateTime>`. Remove
+  `.copied()` or dereferences of its result. Both accessors capture the
+  current value. A sibling handle can update its session without changing
+  a previously returned value. Immutable `SessionSnapshot` accessors and
+  persisted formats are unchanged.
+
 ## 0.5.0 — 2026-12-06
 
 ### Breaking changes

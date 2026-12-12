@@ -18,52 +18,6 @@ thread_local! {
     static IDENTITY_GENERATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-struct ChainNode<T> {
-    value: T,
-    next: OnceLock<Box<ChainNode<T>>>,
-}
-
-/// Lock-free append-only chain allowing `&Session` methods (`id`, `expiry`)
-/// to return borrowed references tied to `&self` across shared clones in 100%
-/// safe Rust. Appends are serialized under `SessionShared::data`'s write lock.
-struct AppendChain<T> {
-    head: OnceLock<Box<ChainNode<T>>>,
-}
-
-impl<T> Default for AppendChain<T> {
-    fn default() -> Self {
-        Self {
-            head: OnceLock::new(),
-        }
-    }
-}
-
-impl<T> AppendChain<T> {
-    fn latest(&self) -> Option<&T> {
-        let mut cur = self.head.get()?;
-        while let Some(next) = cur.next.get() {
-            cur = next;
-        }
-        Some(&cur.value)
-    }
-
-    fn push(&self, value: T) {
-        let mut slot = &self.head;
-        while let Some(existing) = slot.get() {
-            slot = &existing.next;
-        }
-        let _ = slot.set(Box::new(ChainNode {
-            value,
-            next: OnceLock::new(),
-        }));
-    }
-
-    fn clear(&mut self) {
-        self.head = OnceLock::new();
-    }
-}
-
-// Revisions and outgoing-cookie state share the map's lock so snapshots and
 /// A validated JSON value stored without double-escaping.
 ///
 /// In human-readable formats (such as JSON for Redis, MongoDB, and SQLx
@@ -116,9 +70,14 @@ impl<'de> Deserialize<'de> for RawJson {
     }
 }
 
-// request-local clones observe one consistent lineage.
+// Identity, expiry, values and outgoing cookies belong to the same revision.
+// Readers borrow under the data lock or take an owned snapshot.
 #[derive(Default, Debug)]
 struct SessionData {
+    id: Option<String>,
+    expiry: Option<DateTime>,
+    // Lazily generated for a fresh session. Rotation replaces it in place.
+    initial_identity: OnceLock<(String, String)>,
     values: Arc<HashMap<String, RawJson>>,
     principal: Option<String>,
     cookie: OutgoingCookie,
@@ -148,29 +107,34 @@ struct CapturedWrite {
 pub(crate) struct SessionShared {
     data: RwLock<SessionData>,
     persisted_id: RwLock<Option<String>>,
-    // `(cookie_value, id)` generated lazily at most once for a fresh lineage.
-    initial_identity: OnceLock<(String, String)>,
-    id_chain: AppendChain<String>,
-    expiry_chain: AppendChain<Option<DateTime>>,
     creation_claimed: AtomicBool,
     pub(crate) destroy: AtomicBool,
     lifecycle: crate::session_lifecycle::Lifecycle,
 }
 
-impl SessionShared {
+impl SessionData {
     fn initial_pair(&self) -> &(String, String) {
         self.initial_identity.get_or_init(generate_server_identity)
     }
 
     fn current_id(&self) -> &str {
-        match self.id_chain.latest() {
-            Some(id) => id.as_str(),
-            None => &self.initial_pair().1,
-        }
+        self.id.as_deref().unwrap_or_else(|| &self.initial_pair().1)
     }
 
-    fn current_expiry(&self) -> Option<DateTime> {
-        self.expiry_chain.latest().copied().flatten()
+    fn capture_write(&self, target_id: &str) -> CapturedWrite {
+        CapturedWrite {
+            target_id: target_id.to_owned(),
+            rotation_from: self.rotation_from.clone(),
+            cookie_generation: self.cookie_generation,
+            // A sibling can rotate before the store acknowledges this write.
+            // Keep the matching cookie on the save, never in a history list.
+            cookie: match &self.cookie {
+                OutgoingCookie::InitialPending => {
+                    OutgoingCookie::Explicit(self.initial_pair().0.clone())
+                }
+                other => other.clone(),
+            },
+        }
     }
 }
 
@@ -401,33 +365,29 @@ pub struct Session {
 
 impl Serialize for Session {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let id = self.id();
-        let expiry = self.expiry().copied();
-        match self.shared.get() {
-            Some(shared) => {
-                let data = shared
-                    .data
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner());
-                WireSession {
-                    id,
-                    expiry,
-                    data: &data.values,
-                    principal: data.principal.as_deref(),
-                }
-                .serialize(serializer)
+        if self.shared.get().is_none()
+            && let Some(id) = &self.unshared_id
+        {
+            return WireSession {
+                id,
+                expiry: self.unshared_expiry,
+                data: &HashMap::new(),
+                principal: self.unshared_principal.as_deref(),
             }
-            None => {
-                let empty = HashMap::new();
-                WireSession {
-                    id,
-                    expiry,
-                    data: &empty,
-                    principal: self.unshared_principal.as_deref(),
-                }
-                .serialize(serializer)
-            }
+            .serialize(serializer);
         }
+        let data = self
+            .shared()
+            .data
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        WireSession {
+            id: data.current_id(),
+            expiry: data.expiry,
+            data: &data.values,
+            principal: data.principal.as_deref(),
+        }
+        .serialize(serializer)
     }
 }
 
@@ -468,10 +428,13 @@ impl<'de> Deserialize<'de> for Session {
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Avoid both secrets and data locks: formatting can happen while an
-        // application holds a session lock or handles a poisoned lock.
+        // Formatting must not block if the caller already holds a data lock.
+        let expiry = match self.shared.get() {
+            Some(shared) => shared.data.try_read().ok().and_then(|data| data.expiry),
+            None => self.unshared_expiry,
+        };
         f.debug_struct("Session")
-            .field("expiry", &self.expiry())
+            .field("expiry", &expiry)
             .field("destroyed", &self.is_destroyed())
             .finish_non_exhaustive()
     }
@@ -577,20 +540,14 @@ impl Session {
     ) -> Self {
         let shared = OnceLock::new();
         if !data.is_empty() || principal.is_some() {
-            let id_chain = AppendChain::default();
-            id_chain.push(id.clone());
-            let expiry_chain = AppendChain::default();
-            if expiry.is_some() {
-                expiry_chain.push(expiry);
-            }
             let _ = shared.set(Arc::new(SessionShared {
                 data: RwLock::new(SessionData {
+                    id: Some(id.clone()),
+                    expiry,
                     values: Arc::new(data),
                     principal: principal.clone(),
                     ..SessionData::default()
                 }),
-                id_chain,
-                expiry_chain,
                 ..SessionShared::default()
             }));
         }
@@ -632,25 +589,17 @@ impl Session {
 
     fn shared(&self) -> &Arc<SessionShared> {
         self.shared.get_or_init(|| {
-            let id_chain = AppendChain::default();
-            if let Some(id) = &self.unshared_id {
-                id_chain.push(id.clone());
-            }
-            let expiry_chain = AppendChain::default();
-            if self.unshared_expiry.is_some() {
-                expiry_chain.push(self.unshared_expiry);
-            }
             let initial_revision =
                 u64::from(self.unshared_metadata_changed.load(Ordering::Acquire));
             Arc::new(SessionShared {
                 data: RwLock::new(SessionData {
+                    id: self.unshared_id.clone(),
+                    expiry: self.unshared_expiry,
                     principal: self.unshared_principal.clone(),
                     cookie: self.unshared_cookie.clone(),
                     revision: initial_revision,
                     ..SessionData::default()
                 }),
-                id_chain,
-                expiry_chain,
                 ..SessionShared::default()
             })
         })
@@ -660,51 +609,39 @@ impl Session {
         *self
             .captured_write
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(CapturedWrite {
-            target_id: target_id.to_owned(),
-            rotation_from: data.rotation_from.clone(),
-            cookie_generation: data.cookie_generation,
-            cookie: data.cookie.clone(),
-        });
+            .unwrap_or_else(|error| error.into_inner()) = Some(data.capture_write(target_id));
     }
 
     fn record_captured_write_if_absent(&self) {
-        let mut slot = self
-            .captured_write
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if slot.is_some() {
-            return;
-        }
-        let shared = self.shared();
-        let data = shared
+        // Match the data -> captured_write lock order of record_captured_write.
+        let data = self
+            .shared()
             .data
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        *slot = Some(CapturedWrite {
-            target_id: shared.current_id().to_owned(),
-            rotation_from: data.rotation_from.clone(),
-            cookie_generation: data.cookie_generation,
-            cookie: data.cookie.clone(),
-        });
+        self.captured_write
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_or_insert_with(|| data.capture_write(data.current_id()));
     }
 
     /// An independent persistence snapshot; request-local clones remain shared.
     pub(crate) fn snapshot(&self) -> Self {
         #[cfg(test)]
         SNAPSHOT_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let (values, principal) = match self.shared.get() {
-            Some(shared) => {
-                let data = shared
-                    .data
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner());
-                (Arc::clone(&data.values), data.principal.clone())
-            }
-            None => (Arc::default(), self.unshared_principal.clone()),
+        let (id, expiry, principal, values) = {
+            let data = self
+                .shared()
+                .data
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            (
+                data.current_id().to_owned(),
+                data.expiry,
+                data.principal.clone(),
+                Arc::clone(&data.values),
+            )
         };
-        let id = self.id().to_owned();
-        let expiry = self.expiry().copied();
         self.snapshot_values_with(id, expiry, principal, values)
     }
 
@@ -718,20 +655,14 @@ impl Session {
         let destroyed = self.is_destroyed();
         let shared = OnceLock::new();
         if !values.is_empty() || principal.is_some() || destroyed {
-            let id_chain = AppendChain::default();
-            id_chain.push(id.clone());
-            let expiry_chain = AppendChain::default();
-            if expiry.is_some() {
-                expiry_chain.push(expiry);
-            }
             let _ = shared.set(Arc::new(SessionShared {
                 data: RwLock::new(SessionData {
+                    id: Some(id.clone()),
+                    expiry,
                     values,
                     principal: principal.clone(),
                     ..SessionData::default()
                 }),
-                id_chain,
-                expiry_chain,
                 destroy: AtomicBool::new(destroyed),
                 ..SessionShared::default()
             }));
@@ -756,8 +687,8 @@ impl Session {
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let id = shared.current_id().to_owned();
-        let expiry = shared.current_expiry();
+        let id = data.current_id().to_owned();
+        let expiry = data.expiry;
         let principal = data.principal.clone();
         let values = Arc::clone(&data.values);
         let revision = SaveRevision::capture(shared, &mut data);
@@ -778,8 +709,8 @@ impl Session {
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let id = shared.current_id();
-        let expiry = shared.current_expiry();
+        let id = data.current_id();
+        let expiry = data.expiry;
         let wire = WireSession {
             id,
             expiry,
@@ -788,7 +719,7 @@ impl Session {
         };
         let payload = encode(&wire)?;
         let revision = SaveRevision::capture(shared, &mut data);
-        self.record_captured_write(id, &data);
+        self.record_captured_write(data.current_id(), &data);
         Ok((payload, revision))
     }
 
@@ -849,7 +780,7 @@ impl Session {
         let current_id = captured
             .as_ref()
             .map(|c| c.target_id.clone())
-            .unwrap_or_else(|| self.id().to_owned());
+            .unwrap_or_else(|| self.id());
         let shared = self.shared();
         let origin = shared
             .persisted_id
@@ -900,7 +831,7 @@ impl Session {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let current_id = shared.current_id().to_owned();
+        let current_id = data.current_id().to_owned();
         if origin.is_none() && (!self.fresh || shared.creation_claimed.load(Ordering::Acquire)) {
             return Err(crate::SessionConflict.into());
         }
@@ -912,7 +843,7 @@ impl Session {
             }
             return Ok(None);
         }
-        let expiry = shared.current_expiry();
+        let expiry = data.expiry;
         self.record_captured_write(&current_id, &data);
         Ok(Some(PreparedTouch {
             id: current_id,
@@ -934,7 +865,7 @@ impl Session {
             .unwrap_or_else(|error| error.into_inner());
         let (target_id, captured_rotation_from) = match captured {
             Some(c) => (c.target_id, c.rotation_from),
-            None => (shared.current_id().to_owned(), data.rotation_from.clone()),
+            None => (data.current_id().to_owned(), data.rotation_from.clone()),
         };
         let mut origin = shared
             .persisted_id
@@ -946,7 +877,7 @@ impl Session {
         }
         // If a sibling clone rotated while this write was in flight, record
         // this confirmed target as the pending rotation's persisted origin.
-        if shared.current_id() != target_id && origin.as_deref() == Some(target_id.as_str()) {
+        if data.current_id() != target_id && origin.as_deref() == Some(target_id.as_str()) {
             data.rotation_from = Some(target_id);
         }
     }
@@ -991,13 +922,13 @@ impl Session {
         receipt: Option<Arc<()>>,
         can_outlive_future: bool,
     ) -> crate::Result<crate::SessionWriteGuard> {
-        let target_id = self
+        let captured_id = self
             .captured_write
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-            .map(|c| c.target_id.clone())
-            .unwrap_or_else(|| self.id().to_owned());
+            .map(|c| c.target_id.clone());
+        let target_id = captured_id.unwrap_or_else(|| self.id());
         let can_create = origin.as_deref() != Some(target_id.as_str());
         let shared = Arc::clone(self.shared());
         let guard = shared
@@ -1034,8 +965,8 @@ impl Session {
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let id = shared.current_id().to_owned();
-        let expiry = shared.current_expiry();
+        let id = data.current_id().to_owned();
+        let expiry = data.expiry;
         let principal = data.principal.clone();
         let snapshot =
             crate::SessionSnapshot::new(id.clone(), expiry, principal, Arc::clone(&data.values));
@@ -1059,7 +990,7 @@ impl Session {
             .persistence_origin()
             .ok()
             .flatten()
-            .unwrap_or_else(|| self.id().to_owned());
+            .unwrap_or_else(|| self.id());
         self.destroy();
         target
     }
@@ -1081,7 +1012,7 @@ impl Session {
             .persistence_origin()
             .ok()
             .flatten()
-            .unwrap_or_else(|| self.id().to_owned());
+            .unwrap_or_else(|| self.id());
         Ok(guard)
     }
 
@@ -1098,96 +1029,57 @@ impl Session {
     /// with another request-local clone of the input.
     pub fn validate_loaded(mut self, cookie_value: &str) -> crate::Result<Option<Self>> {
         let expected = Self::id_from_cookie_value(cookie_value)?;
-        if self.id() != expected {
-            return Err(crate::SessionError::invalid_token(
-                "stored session ID does not match cookie",
-            ));
-        }
-        if self.is_expired() {
-            return Ok(None);
-        }
-        if self.is_destroyed() {
-            return Err(crate::SessionConflict.into());
-        }
-        let current_expiry = self.expiry().copied();
-        let current_principal = self.principal();
-        let isolated = match self.shared.take() {
-            Some(mut arc) => {
-                if let Some(unique) = Arc::get_mut(&mut arc) {
-                    let data = unique
-                        .data
-                        .get_mut()
-                        .unwrap_or_else(|error| error.into_inner());
-                    data.cookie = OutgoingCookie::None;
-                    data.rotation_from = None;
-                    data.persisted_revision = data.revision;
-                    data.uncertain_save = false;
-                    data.overlapping_saves = false;
-                    unique.id_chain.clear();
-                    unique.id_chain.push(expected.clone());
-                    unique.expiry_chain.clear();
-                    if current_expiry.is_some() {
-                        unique.expiry_chain.push(current_expiry);
-                    }
-                    *unique
-                        .persisted_id
-                        .get_mut()
-                        .unwrap_or_else(|error| error.into_inner()) = Some(expected.clone());
-                    *unique.creation_claimed.get_mut() = false;
-                    *unique.destroy.get_mut() = false;
-                    unique.lifecycle = crate::session_lifecycle::Lifecycle::default();
-                    arc
-                } else {
-                    let (values, principal) = {
-                        let data = arc.data.read().unwrap_or_else(|error| error.into_inner());
-                        (Arc::clone(&data.values), data.principal.clone())
-                    };
-                    let id_chain = AppendChain::default();
-                    id_chain.push(expected.clone());
-                    let expiry_chain = AppendChain::default();
-                    if current_expiry.is_some() {
-                        expiry_chain.push(current_expiry);
-                    }
-                    Arc::new(SessionShared {
-                        data: RwLock::new(SessionData {
-                            values,
-                            principal,
-                            ..SessionData::default()
-                        }),
-                        id_chain,
-                        expiry_chain,
-                        persisted_id: RwLock::new(Some(expected.clone())),
-                        ..SessionShared::default()
-                    })
-                }
+        let (values, current_expiry, current_principal) = {
+            let data = self
+                .shared()
+                .data
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if data.current_id() != expected {
+                return Err(crate::SessionError::invalid_token(
+                    "stored session ID does not match cookie",
+                ));
             }
-            None => {
-                let id_chain = AppendChain::default();
-                id_chain.push(expected.clone());
-                let expiry_chain = AppendChain::default();
-                if current_expiry.is_some() {
-                    expiry_chain.push(current_expiry);
-                }
-                Arc::new(SessionShared {
-                    data: RwLock::new(SessionData {
-                        principal: current_principal.clone(),
-                        ..SessionData::default()
-                    }),
-                    id_chain,
-                    expiry_chain,
-                    persisted_id: RwLock::new(Some(expected.clone())),
-                    ..SessionShared::default()
-                })
+            if data
+                .expiry
+                .is_some_and(|expiry| expiry < DateTime::now_utc())
+            {
+                return Ok(None);
             }
+            if self.is_destroyed() {
+                return Err(crate::SessionConflict.into());
+            }
+            (
+                Arc::clone(&data.values),
+                data.expiry,
+                data.principal.clone(),
+            )
         };
-        let shared = OnceLock::new();
-        let _ = shared.set(isolated);
+        // Use only the validated revision, even if a sibling rotates or
+        // changes the values before we finish isolating this loaded handle.
+        let isolated = SessionShared {
+            data: RwLock::new(SessionData {
+                id: Some(expected.clone()),
+                expiry: current_expiry,
+                values,
+                principal: current_principal.clone(),
+                ..SessionData::default()
+            }),
+            persisted_id: RwLock::new(Some(expected.clone())),
+            ..SessionShared::default()
+        };
+        let mut shared = self.shared.take().expect("initialized above");
+        if let Some(unique) = Arc::get_mut(&mut shared) {
+            *unique = isolated;
+        } else {
+            shared = Arc::new(isolated);
+        }
         self.unshared_id = Some(expected);
         self.unshared_expiry = current_expiry;
         self.unshared_principal = current_principal;
         self.unshared_cookie = OutgoingCookie::None;
         self.unshared_metadata_changed = AtomicBool::new(false);
-        self.shared = shared;
+        self.shared = OnceLock::from(shared);
         self.captured_write = std::sync::Mutex::new(None);
         self.owns_cookie = true;
         self.fresh = false;
@@ -1241,7 +1133,7 @@ impl Session {
     /// # #[tokio::main]
     /// # async fn main() -> saysion::Result {
     /// let session = Session::new();
-    /// let id = session.id().to_string();
+    /// let id = session.id();
     /// let cookie_value = session.into_cookie_value().unwrap();
     /// assert_eq!(id, Session::id_from_cookie_value(&cookie_value)?);
     /// # Ok(())
@@ -1306,7 +1198,8 @@ impl Session {
             .is_some_and(|shared| shared.destroy.load(Ordering::SeqCst))
     }
 
-    /// Gets the session id
+    /// Returns an owned snapshot of the current session ID. A sibling clone can
+    /// rotate the ID without invalidating the returned value.
     ///
     /// # Example
     ///
@@ -1315,22 +1208,23 @@ impl Session {
     /// # #[tokio::main]
     /// # async fn main() -> saysion::Result {
     /// let session = Session::new();
-    /// let id = session.id().to_owned();
+    /// let id = session.id();
     /// let cookie_value = session.into_cookie_value().unwrap();
     /// assert_eq!(id, Session::id_from_cookie_value(&cookie_value)?);
     /// # Ok(()) }
     /// ```
-    pub fn id(&self) -> &str {
-        match self.shared.get() {
-            Some(shared) => match shared.id_chain.latest() {
-                Some(id) => id.as_str(),
-                None => &shared.initial_pair().1,
-            },
-            None => match &self.unshared_id {
-                Some(id) => id.as_str(),
-                None => &self.shared().initial_pair().1,
-            },
+    pub fn id(&self) -> String {
+        if self.shared.get().is_none()
+            && let Some(id) = &self.unshared_id
+        {
+            return id.clone();
         }
+        self.shared()
+            .data
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .current_id()
+            .to_owned()
     }
 
     /// inserts a serializable value into the session hashmap. returns
@@ -1564,10 +1458,10 @@ impl Session {
     /// # #[tokio::main]
     /// # async fn main() -> saysion::Result {
     /// let mut session = Session::new();
-    /// let old_id = session.id().to_string();
+    /// let old_id = session.id();
     /// session.regenerate();
-    /// assert!(session.id() != &old_id);
-    /// let new_id = session.id().to_string();
+    /// assert!(session.id() != old_id);
+    /// let new_id = session.id();
     /// let cookie_value = session.into_cookie_value().unwrap();
     /// assert_eq!(new_id, Session::id_from_cookie_value(&cookie_value)?);
     /// # Ok(())
@@ -1586,15 +1480,13 @@ impl Session {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         if let Some(origin_id) = origin.as_deref() {
-            let current_id = shared
-                .id_chain
-                .latest()
-                .map_or_else(|| shared.initial_pair().1.as_str(), String::as_str);
+            let current_id = data.current_id();
             if origin_id == current_id || data.rotation_from.as_deref() == Some(origin_id) {
                 data.rotation_from = origin;
             }
         }
-        shared.id_chain.push(id);
+        data.id = Some(id);
+        data.initial_identity.take();
         data.cookie = OutgoingCookie::Explicit(cookie_value);
         data.cookie_generation = data.cookie_generation.wrapping_add(1);
         data.revision = data.revision.wrapping_add(1);
@@ -1618,18 +1510,16 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub fn set_cookie_value(&mut self, cookie_value: String) {
-        // Ensure an unmaterialized fresh session fixes its session ID before
-        // replacing the outgoing cookie value.
-        let _ = self.id();
         self.owns_cookie = true;
         let shared = self.shared();
         let mut data = shared
             .data
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        let _ = data.current_id();
         let unchanged = match &data.cookie {
             OutgoingCookie::Explicit(existing) => existing == &cookie_value,
-            OutgoingCookie::InitialPending => shared
+            OutgoingCookie::InitialPending => data
                 .initial_identity
                 .get()
                 .is_some_and(|(initial_cookie, _)| initial_cookie == &cookie_value),
@@ -1693,7 +1583,7 @@ impl Session {
         }
     }
 
-    /// returns the expiry timestamp of this session, if there is one
+    /// Returns the current expiry timestamp by value, if there is one.
     ///
     /// # Example
     ///
@@ -1707,10 +1597,16 @@ impl Session {
     /// assert!(session.expiry().is_some());
     /// # Ok(()) }
     /// ```
-    pub fn expiry(&self) -> Option<&DateTime> {
+    pub fn expiry(&self) -> Option<DateTime> {
         match self.shared.get() {
-            Some(shared) => shared.expiry_chain.latest().and_then(|opt| opt.as_ref()),
-            None => self.unshared_expiry.as_ref(),
+            Some(shared) => {
+                shared
+                    .data
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .expiry
+            }
+            None => self.unshared_expiry,
         }
     }
 
@@ -1721,9 +1617,8 @@ impl Session {
                 .data
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
-            let current = shared.expiry_chain.latest().copied().flatten();
-            if current != expiry {
-                shared.expiry_chain.push(expiry);
+            if data.expiry != expiry {
+                data.expiry = expiry;
                 data.revision = data.revision.wrapping_add(1);
             }
         } else {
@@ -1751,9 +1646,8 @@ impl Session {
                 .data
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
-            let current = shared.expiry_chain.latest().copied().flatten();
-            if current != Some(expiry) {
-                shared.expiry_chain.push(Some(expiry));
+            if data.expiry != Some(expiry) {
+                data.expiry = Some(expiry);
                 data.revision = data.revision.wrapping_add(1);
             }
         } else if self.unshared_expiry != Some(expiry) {
@@ -1825,7 +1719,7 @@ impl Session {
     /// ```
     pub fn is_expired(&self) -> bool {
         match self.expiry() {
-            Some(expiry) => *expiry < DateTime::now_utc(),
+            Some(expiry) => expiry < DateTime::now_utc(),
             None => false,
         }
     }
@@ -1953,7 +1847,7 @@ impl Session {
     /// # }
     /// ```
     pub fn expires_in(&self) -> Option<std::time::Duration> {
-        expires_in_from(self.expiry().copied())
+        expires_in_from(self.expiry())
     }
 
     /// takes the cookie value and consume this session.
@@ -1987,33 +1881,22 @@ impl Session {
                 OutgoingCookie::InitialPending => Some(generate_server_identity().0),
             },
             Some(shared) => {
-                let cookie_state = {
-                    let mut data = shared
-                        .data
-                        .write()
-                        .unwrap_or_else(|error| error.into_inner());
-                    match captured {
-                        Some(c) if data.cookie_generation != c.cookie_generation => {
-                            // Preserve a newer regenerate()/set_cookie_value() cookie
-                            // as pending; only emit the cookie matching this confirmed write.
-                            c.cookie
-                        }
-                        _ => std::mem::take(&mut data.cookie),
+                let mut data = shared
+                    .data
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner());
+                let cookie_state = match captured {
+                    Some(c) if data.cookie_generation != c.cookie_generation => {
+                        // Preserve a newer regenerate()/set_cookie_value() cookie
+                        // as pending; only emit the cookie matching this confirmed write.
+                        c.cookie
                     }
+                    _ => std::mem::take(&mut data.cookie),
                 };
                 match cookie_state {
                     OutgoingCookie::None => None,
                     OutgoingCookie::Explicit(cookie) => Some(cookie),
-                    OutgoingCookie::InitialPending => match Arc::try_unwrap(shared) {
-                        Ok(mut unique) => Some(
-                            unique
-                                .initial_identity
-                                .take()
-                                .unwrap_or_else(generate_server_identity)
-                                .0,
-                        ),
-                        Err(shared) => Some(shared.initial_pair().0.clone()),
-                    },
+                    OutgoingCookie::InitialPending => Some(data.initial_pair().0.clone()),
                 }
             }
         }
@@ -2159,7 +2042,7 @@ mod persistence_tests {
         let expected_json = serde_json::to_string(&session)?;
         let captured = session.serialize_json()?;
         assert_eq!(captured.id, session.id());
-        assert_eq!(captured.expiry, session.expiry().copied());
+        assert_eq!(captured.expiry, session.expiry());
         assert_eq!(captured.principal, session.principal());
         assert_eq!(captured.json, expected_json);
         session.insert("value", 2_u64)?;
@@ -2245,6 +2128,35 @@ mod persistence_tests {
     }
 
     #[test]
+    fn shared_metadata_replaces_old_versions_and_preserves_external_snapshots() {
+        let mut session = Session::new();
+        let initial = time::OffsetDateTime::now_utc();
+        session.set_expiry(initial);
+        let mut sibling = session.clone();
+        let first_id = session.id();
+        let first_expiry = session.expiry();
+        let snapshot = session.snapshot();
+
+        for index in 1..=10_000 {
+            sibling.regenerate();
+            sibling.set_expiry(initial + time::Duration::seconds(index));
+        }
+        assert_eq!(session.id(), sibling.id());
+        assert_ne!(session.id(), first_id);
+        assert_eq!(
+            session.expiry(),
+            Some(initial + time::Duration::seconds(10_000))
+        );
+        assert_eq!(first_expiry, Some(initial));
+        assert_eq!(snapshot.id(), first_id);
+        assert_eq!(snapshot.expiry(), first_expiry);
+        let data = session.shared().data.read().unwrap();
+        assert!(data.initial_identity.get().is_none());
+        assert!(data.rotation_from.is_none());
+        assert!(data.id.is_some());
+    }
+
+    #[test]
     fn clones_share_rotated_persistence_origin_and_snapshots_lack_authority() {
         let session = Session::new().mark_loaded();
         let pre_rotation_snapshot = session.snapshot();
@@ -2256,11 +2168,11 @@ mod persistence_tests {
         session.mark_persisted();
         assert_eq!(
             session.persistence_origin().unwrap().as_deref(),
-            Some(session.id())
+            Some(session.id().as_str())
         );
         assert_eq!(
             clone.persistence_origin().unwrap().as_deref(),
-            Some(session.id())
+            Some(session.id().as_str())
         );
     }
 
@@ -2268,7 +2180,7 @@ mod persistence_tests {
     fn serialize_json_and_prepare_touch_capture_identity_before_sibling_rotation() -> crate::Result
     {
         let session = Session::new();
-        let initial_id = session.id().to_owned();
+        let initial_id = session.id();
         let mut sibling = session.clone();
         sibling.expire_in(std::time::Duration::from_secs(60));
 
@@ -2277,7 +2189,7 @@ mod persistence_tests {
         assert_eq!(captured.id, initial_id);
         let parsed: Session = serde_json::from_str(&captured.json)?;
         assert_eq!(parsed.id(), captured.id);
-        assert_eq!(parsed.expiry().copied(), initial_expiry);
+        assert_eq!(parsed.expiry(), initial_expiry);
 
         // A sibling rotating after serialization must not alter the captured
         // target identity or cookie for the in-flight write.
@@ -2299,7 +2211,7 @@ mod persistence_tests {
         let loaded = parsed
             .validate_loaded(&cookie)?
             .expect("valid loaded session");
-        let loaded_id = loaded.id().to_owned();
+        let loaded_id = loaded.id();
         let mut loaded_sibling = loaded.clone();
         let touch = loaded.prepare_touch()?.expect("loaded session can touch");
         assert_eq!(touch.id, loaded_id);

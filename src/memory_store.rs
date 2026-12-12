@@ -38,7 +38,7 @@ impl MemoryShard {
         let previous = self.remove(id);
         let key: Arc<str> = Arc::from(id);
         if let Some(expiry) = session.expiry() {
-            self.expiries.insert((*expiry, key.clone()));
+            self.expiries.insert((expiry, key.clone()));
         }
         if let Some(principal) = session.principal() {
             self.principals
@@ -53,7 +53,7 @@ impl MemoryShard {
     fn remove(&mut self, id: &str) -> Option<Session> {
         let (key, previous) = self.records.remove_entry(id)?;
         if let Some(expiry) = previous.expiry() {
-            self.expiries.remove(&(*expiry, key.clone()));
+            self.expiries.remove(&(expiry, key.clone()));
         }
         if let Some(principal) = previous.principal()
             && let Some(ids) = self.principals.get_mut(principal.as_str())
@@ -74,7 +74,7 @@ impl MemoryShard {
         for id in ids {
             if let Some((key, previous)) = self.records.remove_entry(id.as_ref()) {
                 if let Some(expiry) = previous.expiry() {
-                    self.expiries.remove(&(*expiry, key));
+                    self.expiries.remove(&(expiry, key));
                 }
                 removed += 1;
             }
@@ -434,7 +434,7 @@ impl MemoryStore {
                 let expired = state
                     .records
                     .get(id.as_ref())
-                    .is_some_and(|session| session.expiry().is_some_and(|expiry| *expiry < now));
+                    .is_some_and(|session| session.expiry().is_some_and(|expiry| expiry < now));
                 if expired && let Some(session) = state.remove(id.as_ref()) {
                     removed.push(session);
                     count += 1;
@@ -498,7 +498,7 @@ impl MemoryStore {
             active += state
                 .records
                 .values()
-                .filter(|session| session.expiry().is_none_or(|expiry| *expiry >= now))
+                .filter(|session| session.expiry().is_none_or(|expiry| expiry >= now))
                 .count();
         }
         active
@@ -554,7 +554,7 @@ mod tests {
             let expected: BTreeSet<_> = state
                 .records
                 .iter()
-                .filter_map(|(id, session)| session.expiry().map(|expiry| (*expiry, id.clone())))
+                .filter_map(|(id, session)| session.expiry().map(|expiry| (expiry, id.clone())))
                 .collect();
             assert_eq!(state.expiries, expected);
             assert_eq!(
@@ -571,7 +571,7 @@ mod tests {
         let first_id = Session::id_from_cookie_value(&first_cookie)?;
         let mut other = Session::new();
         other.insert("owner", "other")?;
-        let other_id = other.id().to_owned();
+        let other_id = other.id();
         let other_cookie = store.store_session(other).await?.unwrap();
         {
             let other_slot = &store.inner.shards[shard_index(&other_id)];
@@ -605,7 +605,7 @@ mod tests {
         let now = time::OffsetDateTime::now_utc();
         let mut session = Session::new();
         session.set_expiry(now);
-        let id = session.id().to_owned();
+        let id = session.id();
         state.insert(&id, session);
         assert!(state.expired_candidates(now, 10, &counter).is_empty());
         assert_eq!(
@@ -621,7 +621,7 @@ mod tests {
         for _ in 0..1_007 {
             let mut session = Session::new();
             session.set_expiry(expiry);
-            test_insert_raw_record(&store, session.id(), session.snapshot()).await;
+            test_insert_raw_record(&store, &session.id(), session.snapshot()).await;
         }
         assert!(store.cleanup_batch(0).await.is_err());
         assert!(store.cleanup_batch(10_001).await.is_err());
@@ -646,7 +646,7 @@ mod tests {
         for _ in 0..5 {
             let mut session = Session::new();
             session.set_expiry(now - Duration::from_secs(1));
-            test_insert_raw_record(&store, session.id(), session.snapshot()).await;
+            test_insert_raw_record(&store, &session.id(), session.snapshot()).await;
         }
         // Model both callers selecting before either gets the removal lock.
         let first = store.expired_candidates(now, 3).await;
@@ -668,14 +668,14 @@ mod tests {
         for _ in 0..20_000 {
             let mut live = Session::new();
             live.set_expiry(now + Duration::from_secs(3_600));
-            test_insert_raw_record(&store, live.id(), live.snapshot()).await;
+            test_insert_raw_record(&store, &live.id(), live.snapshot()).await;
             let permanent = Session::new();
-            test_insert_raw_record(&store, permanent.id(), permanent.snapshot()).await;
+            test_insert_raw_record(&store, &permanent.id(), permanent.snapshot()).await;
         }
         for _ in 0..3 {
             let mut expired = Session::new();
             expired.set_expiry(now - Duration::from_secs(1));
-            test_insert_raw_record(&store, expired.id(), expired.snapshot()).await;
+            test_insert_raw_record(&store, &expired.id(), expired.snapshot()).await;
         }
         assert_eq!(store.count().await, 40_003);
         assert_eq!(store.count_active().await, 40_000);
@@ -706,8 +706,8 @@ mod tests {
         let store = MemoryStore::new();
         let mut session = Session::new();
         session.expire_in(Duration::from_secs(3_600));
-        let old_expiry = *session.expiry().unwrap();
-        let old_id = session.id().to_owned();
+        let old_expiry = session.expiry().unwrap();
+        let old_id = session.id();
         let old_cookie = store.store_session(session).await?.unwrap();
         let mut loaded = store.load_session(old_cookie.clone()).await?.unwrap();
         loaded.set_expiry(old_expiry + Duration::from_secs(3_600));
@@ -725,7 +725,7 @@ mod tests {
         assert_all_shards_consistent(&store).await;
         let mut rotating = store.load_session(old_cookie).await?.unwrap();
         // Force a cross-shard rotation to verify two-shard lock ordering & index sync.
-        while shard_index(rotating.id()) == shard_index(&old_id) {
+        while shard_index(&rotating.id()) == shard_index(&old_id) {
             rotating.regenerate();
         }
         let cookie = store.store_session(rotating).await?.unwrap();
@@ -749,22 +749,22 @@ mod tests {
     async fn concurrent_opposing_cross_shard_rotations_never_deadlock() -> Result {
         let store = MemoryStore::new();
         let first_session = Session::new();
-        let first_shard = shard_index(first_session.id());
+        let first_shard = shard_index(&first_session.id());
         let first_cookie = store.store_session(first_session).await?.unwrap();
 
         let mut second_session = Session::new();
-        while shard_index(second_session.id()) == first_shard {
+        while shard_index(&second_session.id()) == first_shard {
             second_session = Session::new();
         }
-        let second_shard = shard_index(second_session.id());
+        let second_shard = shard_index(&second_session.id());
         let second_cookie = store.store_session(second_session).await?.unwrap();
 
         let mut rot_a = store.load_session(first_cookie).await?.unwrap();
-        while shard_index(rot_a.id()) != second_shard {
+        while shard_index(&rot_a.id()) != second_shard {
             rot_a.regenerate();
         }
         let mut rot_b = store.load_session(second_cookie).await?.unwrap();
-        while shard_index(rot_b.id()) != first_shard {
+        while shard_index(&rot_b.id()) != first_shard {
             rot_b.regenerate();
         }
 
@@ -818,7 +818,7 @@ mod tests {
         let mut session = Session::new();
         session.insert("value", 1)?;
         let mut editor = session.clone();
-        let target_slot = &store.inner.shards[shard_index(session.id())];
+        let target_slot = &store.inner.shards[shard_index(&session.id())];
         let blocker = target_slot.lock.write().await;
         let mut save = std::pin::pin!(store.store_session(session));
         poll_fn(|cx| match save.as_mut().poll(cx) {
@@ -862,11 +862,11 @@ mod tests {
         let cookie = store.store_session(session).await?.unwrap();
         // Model expiry while an already-loaded request is still running.
         {
-            let slot = &store.inner.shards[shard_index(renewed.id())];
+            let slot = &store.inner.shards[shard_index(&renewed.id())];
             let mut state = slot.lock.write().await;
-            let mut expired = state.remove(renewed.id()).unwrap();
+            let mut expired = state.remove(&renewed.id()).unwrap();
             expired.set_expiry(now - Duration::from_secs(1));
-            state.insert(renewed.id(), expired);
+            state.insert(&renewed.id(), expired);
             slot.sync_earliest(&state);
         }
         let candidates = store.expired_candidates(now, 10).await;
@@ -890,7 +890,7 @@ mod tests {
         for _ in 0..(CLEANUP_BATCH_SIZE + 1) {
             let mut session = Session::new();
             session.set_expiry(now - Duration::from_secs(1));
-            test_insert_raw_record(&store, session.id(), session.snapshot()).await;
+            test_insert_raw_record(&store, &session.id(), session.snapshot()).await;
         }
         let mut live = Session::new();
         live.set_expiry(now + Duration::from_secs(3_600));
@@ -943,18 +943,18 @@ mod tests {
         let store = MemoryStore::new();
         let mut session = Session::new();
         session.expire_in(Duration::from_secs(1));
-        let original_expires = *session.expiry().unwrap();
+        let original_expires = session.expiry().unwrap();
         let cookie_value = store.store_session(session).await?.unwrap();
 
         let mut session = store.load_session(cookie_value.clone()).await?.unwrap();
 
-        assert_eq!(session.expiry().unwrap(), &original_expires);
+        assert_eq!(session.expiry().unwrap(), original_expires);
         session.expire_in(Duration::from_secs(3));
-        let new_expires = *session.expiry().unwrap();
+        let new_expires = session.expiry().unwrap();
         assert_eq!(None, store.store_session(session).await?);
 
         let session = store.load_session(cookie_value.clone()).await?.unwrap();
-        assert_eq!(session.expiry().unwrap(), &new_expires);
+        assert_eq!(session.expiry().unwrap(), new_expires);
 
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(None, store.load_session(cookie_value).await?);
@@ -1025,7 +1025,7 @@ mod tests {
         let store = MemoryStore::new();
         let mut session = Session::new();
         session.insert("step", 1_u32)?;
-        let first_id = session.id().to_owned();
+        let first_id = session.id();
         let mut sibling = session.clone();
 
         // Hold the target shard's write lock so store_session suspends after
@@ -1040,7 +1040,7 @@ mod tests {
 
         // Sibling rotates while store_session is waiting on the shard lock.
         sibling.regenerate();
-        let second_id = sibling.id().to_owned();
+        let second_id = sibling.id();
         assert_ne!(second_id, first_id);
 
         drop(shard_guard);

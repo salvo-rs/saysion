@@ -76,7 +76,7 @@ async fn repeated_regeneration_replaces_the_original_persisted_id() -> saysion::
     let old_cookie = store.store_session(Session::new()).await?.unwrap();
     let mut session = store.load_session(old_cookie.clone()).await?.unwrap();
     session.regenerate();
-    let intermediate_id = session.id().to_owned();
+    let intermediate_id = session.id();
     session.regenerate();
     let new_cookie = store.store_session(session).await?.unwrap();
 

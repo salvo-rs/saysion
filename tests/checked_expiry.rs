@@ -7,10 +7,10 @@ fn excessive_ttls_preserve_expiry_and_change_tracking() -> saysion::Result {
     let mut session = Session::new();
     session.expire_in(Duration::from_secs(60));
     session.reset_data_changed();
-    let expiry = session.expiry().copied();
+    let expiry = session.expiry();
     for ttl in [Duration::MAX, Duration::from_secs(i64::MAX as u64)] {
         assert!(session.try_expire_in(ttl).is_err());
-        assert_eq!(session.expiry().copied(), expiry);
+        assert_eq!(session.expiry(), expiry);
         assert!(!session.needs_persist());
     }
     Ok(())

@@ -71,13 +71,13 @@ async fn metadata_only_and_unchanged_updates_succeed_for_existing_records() -> s
     let cookie = store.store_session(Session::new()).await?.unwrap();
     let mut loaded = store.load_session(cookie.clone()).await?.unwrap();
     loaded.expire_in(std::time::Duration::from_secs(60));
-    let expiry = *loaded.expiry().unwrap();
+    let expiry = loaded.expiry().unwrap();
     assert!(loaded.data_changed());
     assert!(store.store_session(loaded).await?.is_none());
 
     let unchanged = store.load_session(cookie.clone()).await?.unwrap();
     assert!(!unchanged.data_changed());
-    assert_eq!(unchanged.expiry(), Some(&expiry));
+    assert_eq!(unchanged.expiry(), Some(expiry));
     assert!(store.store_session(unchanged).await?.is_none());
     assert!(store.load_session(cookie).await?.is_some());
     assert_eq!(store.count().await?, 1);

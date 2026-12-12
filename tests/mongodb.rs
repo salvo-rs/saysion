@@ -142,7 +142,7 @@ async fn mongodb_lookup_filters_expired_documents_before_ttl_purge() {
         .collection::<Document>(&coll_name);
 
     let expired_session = Session::new();
-    let expired_id = expired_session.id().to_owned();
+    let expired_id = expired_session.id();
     let expired_cookie = expired_session.into_cookie_value().unwrap();
     raw_coll
         .insert_one(doc! {

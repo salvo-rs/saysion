@@ -263,12 +263,12 @@ mod tests {
         let mut session = Session::new();
         session.insert("user_id", 42_u64)?;
         session.expire_in(std::time::Duration::from_secs(1800));
-        let expiry = *session.expiry().unwrap();
+        let expiry = session.expiry().unwrap();
         let cookie = store.store_session(session).await?.unwrap();
         assert!(cookie.len() <= MAX_VALUE_LEN);
         let loaded = store.load_session(cookie).await?.unwrap();
         assert_eq!(loaded.get::<u64>("user_id"), Some(42));
-        assert_eq!(loaded.expiry(), Some(&expiry));
+        assert_eq!(loaded.expiry(), Some(expiry));
         assert!(!loaded.data_changed());
 
         let mut expired = Session::new();
