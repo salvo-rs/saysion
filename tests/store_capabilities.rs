@@ -63,3 +63,25 @@ fn synchronous_client_session_codecs_roundtrip_and_reject_destroyed() -> saysion
     roundtrip_codec(&saysion::EncryptedCookieStore::new([22; 32])?)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn client_codecs_cannot_confirm_server_side_deletion() -> saysion::Result {
+    async fn check(store: impl SessionStore) {
+        assert!(matches!(
+            store.destroy_session(Session::new()).await,
+            Err(saysion::SessionError::UnsupportedOperation(
+                "destroy_session"
+            ))
+        ));
+        assert!(matches!(
+            store.clear_store().await,
+            Err(saysion::SessionError::UnsupportedOperation("clear_store"))
+        ));
+    }
+    check(CookieStore::new()).await;
+    #[cfg(feature = "signed-cookie")]
+    check(saysion::SignedCookieStore::new([42; 32])?).await;
+    #[cfg(feature = "encrypted-cookie")]
+    check(saysion::EncryptedCookieStore::new([77; 32])?).await;
+    Ok(())
+}

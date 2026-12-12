@@ -24,6 +24,10 @@ Saysion 提供多种可插拔的会话存储后端,大多数通过 cargo feature
 
 所有存储都实现了 [`SessionStore`] trait,替换时仍须满足各自的安全和撤销要求。
 
+客户端 Cookie 存储的 `destroy_session` 和 `clear_store` 现在返回
+`SessionError::UnsupportedOperation`。注销时应让浏览器中的 Cookie 过期。
+已复制的 Cookie 在到期前仍可用。
+
 ## 客户端 Cookie
 
 `CookieStore` 是**不签名、不加密的编码器**,仅适用于已对完整 Cookie 值认证的

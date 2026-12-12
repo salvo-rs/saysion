@@ -39,7 +39,8 @@ const MAX_BINARY_LEN: usize = (MAX_VALUE_LEN - PREFIX.len()) / 4 * 3;
 /// # Security
 ///
 /// Client-side stores have no server-side revocation state: `destroy_session`
-/// and `clear_store` are no-ops, and removing a browser cookie does not revoke
+/// and `clear_store` return
+/// [`crate::SessionError::UnsupportedOperation`]. Removing a browser cookie does not revoke
 /// previously copied ciphertexts before their authenticated expiry. Always set
 /// a finite session expiry, and use a server-side store when immediate logout
 /// or account-wide revocation is required. Saving a locally destroyed session
@@ -238,14 +239,6 @@ impl SessionStore for EncryptedCookieStore {
 
     async fn store_session(&self, session: Session) -> Result<Option<String>> {
         self.encode_session(session)
-    }
-
-    async fn destroy_session(&self, _session: Session) -> Result {
-        Ok(())
-    }
-
-    async fn clear_store(&self) -> Result {
-        Ok(())
     }
 }
 

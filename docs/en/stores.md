@@ -24,6 +24,10 @@ See the [0.5 migration guide](../migration-0.5.md) before upgrading custom store
 All stores implement the [`SessionStore`] trait, so they are
 interchangeable subject to their security and revocation requirements.
 
+Stateless cookie stores return `SessionError::UnsupportedOperation` for
+`destroy_session` and `clear_store`. Expire the browser cookie on logout.
+Copied cookies remain valid until expiry.
+
 ## In-memory expiry cleanup
 
 `MemoryStore` rejects expired sessions on load, but applications must schedule
