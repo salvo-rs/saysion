@@ -260,7 +260,7 @@ async fn sqlite_touch_session_renews_expiry_without_overwriting_concurrent_data(
     assert!(observer.data_changed());
 
     let loaded = store.load_session(cookie.clone()).await?.unwrap();
-    assert_eq!(loaded.expiry(), Some(&new_expiry));
+    assert_eq!(loaded.expiry(), Some(new_expiry));
     assert_eq!(
         loaded.get::<Vec<String>>("cart"),
         Some(vec!["keyboard".to_owned(), "mouse".to_owned()])
@@ -289,7 +289,7 @@ async fn sqlite_touch_session_renews_expiry_without_overwriting_concurrent_data(
     from_reordered.set_expiry(fallback_expiry);
     assert!(store.touch_session(from_reordered).await?.is_none());
     let after_fallback = store.load_session(cookie.clone()).await?.unwrap();
-    assert_eq!(after_fallback.expiry(), Some(&fallback_expiry));
+    assert_eq!(after_fallback.expiry(), Some(fallback_expiry));
     assert_eq!(
         after_fallback.get::<Vec<String>>("cart"),
         Some(vec![

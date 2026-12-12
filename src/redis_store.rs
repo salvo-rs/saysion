@@ -1223,7 +1223,7 @@ mod tests {
             assert!(local_observer.data_changed());
 
             let reloaded = store.load_session(cookie.clone()).await?.unwrap();
-            assert_eq!(reloaded.expiry(), Some(&extended));
+            assert_eq!(reloaded.expiry(), Some(extended));
             assert_eq!(
                 reloaded.get::<Vec<String>>("cart"),
                 Some(vec!["book".to_owned(), "pen".to_owned()])

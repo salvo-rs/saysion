@@ -343,7 +343,7 @@ mod tests {
         original.insert("big", u128::MAX)?;
         original.expire_in(std::time::Duration::from_secs(60));
         let json = serde_json::to_string(&original)?;
-        let id = original.id().to_owned();
+        let id = original.id();
         let cookie = original.into_cookie_value().unwrap();
 
         let extended = time::OffsetDateTime::now_utc() + std::time::Duration::from_millis(300_123);
@@ -357,7 +357,7 @@ mod tests {
             }),
         };
         let loaded = decode_session_doc(&touched_some, &cookie)?.unwrap();
-        assert_eq!(loaded.expiry(), Some(&extended));
+        assert_eq!(loaded.expiry(), Some(extended));
         assert_eq!(
             loaded.get::<Vec<String>>("cart"),
             Some(vec!["item-a".to_owned(), "item-b".to_owned()])

@@ -302,7 +302,7 @@ async fn failed_first_insert_never_overwrites_a_collision_or_refunds_authority()
     let mut session = Session::new();
     session.insert("value", true)?;
     let observer = session.clone();
-    let id = session.id().to_owned();
+    let id = session.id();
     store
         .records
         .lock()
@@ -358,7 +358,7 @@ async fn a_request_local_destroy_or_rotation_invalidates_a_pending_save() -> Res
 fn save_debug_does_not_expose_identifiers_or_data() -> Result {
     let mut session = Session::new();
     session.insert("secret", "private-session-value")?;
-    let id = session.id().to_owned();
+    let id = session.id();
     let save = session.prepare_save()?;
     let debug = format!("{save:?} {save:#?}");
     assert!(!debug.contains(&id));
@@ -391,7 +391,7 @@ async fn external_store_preserves_the_source_on_replacement_collision() -> Resul
     let cookie = store.store_session(Session::new()).await?.unwrap();
     let mut rotating = store.load_session(cookie.clone()).await?.unwrap();
     rotating.regenerate();
-    let replacement = rotating.id().to_owned();
+    let replacement = rotating.id();
     store
         .records
         .lock()

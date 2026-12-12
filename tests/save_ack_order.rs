@@ -51,7 +51,7 @@ fn reversed_writes_and_completions_stay_dirty_then_a_standalone_save_recovers() 
             old.complete();
             new.complete();
         }
-        let stored: Session = serde_json::from_str(&records[source.id()])?;
+        let stored: Session = serde_json::from_str(&records[&source.id()])?;
         assert_eq!(stored.get::<u32>("value"), Some(1));
         assert_eq!(source.get::<u32>("value"), Some(2));
         assert!(
@@ -62,7 +62,7 @@ fn reversed_writes_and_completions_stay_dirty_then_a_standalone_save_recovers() 
         write(&mut records, &repair)?;
         repair.complete();
         assert!(!source.data_changed());
-        let stored: Session = serde_json::from_str(&records[source.id()])?;
+        let stored: Session = serde_json::from_str(&records[&source.id()])?;
         assert_eq!(stored.get::<u32>("value"), Some(2));
         assert_eq!(snapshot_copy.get_raw("value"), Some("2"));
     }

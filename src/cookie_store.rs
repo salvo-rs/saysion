@@ -193,18 +193,18 @@ mod tests {
         let store = CookieStore::new();
         let mut session = Session::new();
         session.expire_in(Duration::from_secs(1));
-        let original_expires = *session.expiry().unwrap();
+        let original_expires = session.expiry().unwrap();
         let cookie_value = store.store_session(session).await?.unwrap();
 
         let mut session = store.load_session(cookie_value.clone()).await?.unwrap();
 
-        assert_eq!(session.expiry().unwrap(), &original_expires);
+        assert_eq!(session.expiry().unwrap(), original_expires);
         session.expire_in(Duration::from_secs(3));
-        let new_expires = *session.expiry().unwrap();
+        let new_expires = session.expiry().unwrap();
         let cookie_value = store.store_session(session).await?.unwrap();
 
         let session = store.load_session(cookie_value.clone()).await?.unwrap();
-        assert_eq!(session.expiry().unwrap(), &new_expires);
+        assert_eq!(session.expiry().unwrap(), new_expires);
 
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(None, store.load_session(cookie_value).await?);

@@ -13,9 +13,9 @@ fn standard_server_cookies_keep_the_existing_hash_mapping() {
 
     for _ in 0..32 {
         let mut session = Session::new();
-        let original_id = session.id().to_owned();
+        let original_id = session.id();
         session.regenerate();
-        let id = session.id().to_owned();
+        let id = session.id();
         assert_ne!(id, original_id);
         let cookie = session.into_cookie_value().unwrap();
         assert_eq!(cookie.len(), 88);

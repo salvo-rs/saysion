@@ -256,7 +256,7 @@ mod tests {
         let mut session = Session::new();
         session.insert("secret", "super-confidential-token-value")?;
         session.expire_in(Duration::from_secs(1800));
-        let expiry = *session.expiry().unwrap();
+        let expiry = session.expiry().unwrap();
 
         let first_cookie = store.store_session(session.clone()).await?.unwrap();
         let second_cookie = store.store_session(session.clone()).await?.unwrap();
@@ -278,7 +278,7 @@ mod tests {
             loaded.get::<String>("secret").as_deref(),
             Some("super-confidential-token-value")
         );
-        assert_eq!(loaded.expiry(), Some(&expiry));
+        assert_eq!(loaded.expiry(), Some(expiry));
         assert!(!loaded.data_changed());
 
         let mut expired = Session::new();

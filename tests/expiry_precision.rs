@@ -21,7 +21,7 @@ async fn sqlite_preserves_subsecond_expiry_with_legacy_seconds_schema() {
     let expiry = now.replace_nanosecond(999_999_999).unwrap();
     let mut session = Session::new();
     session.set_expiry(expiry);
-    let id = session.id().to_owned();
+    let id = session.id();
     let cookie = store.store_session(session).await.unwrap().unwrap();
 
     let (stored_seconds,): (i64,) =
