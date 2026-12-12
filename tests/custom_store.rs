@@ -19,6 +19,10 @@ struct Gate {
 }
 
 impl SessionStore for CustomStore {
+    fn capabilities(&self) -> saysion::StoreCapabilities {
+        saysion::StoreCapabilities::SERVER_SIDE
+    }
+
     async fn load_session(&self, cookie: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie)?;
         let encoded = self.records.lock().unwrap().get(&id).cloned();

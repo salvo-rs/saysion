@@ -47,6 +47,18 @@ See the [0.5 migration guide](docs/migration-0.5.md) and [changelog](CHANGELOG.m
 Backend setup and feature flags: [English](docs/en/stores.md) |
 [中文](docs/zh/stores.md).
 
+### Deletion and logout
+
+Stateless cookie stores return `SessionError::UnsupportedOperation` from
+`destroy_session` and `clear_store`. On logout, expire the cookie in the
+response. A previously copied cookie remains valid until expiry. Use
+`ClientSessionCodec` when only encoding and decoding is needed.
+
+Custom stores must now declare `capabilities()`. Stateful stores must
+implement both deletion operations before reporting `SERVER_SIDE`.
+Use `Arc<dyn DynSessionStore>` to pass a dynamic store to a generic
+`SessionStore` API. Convert an existing box with `Arc::from(boxed)`.
+
 ## Safety
 This crate uses ``#![deny(unsafe_code)]`` to ensure everything is implemented in
 100% Safe Rust.

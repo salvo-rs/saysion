@@ -23,7 +23,7 @@ impl std::error::Error for SessionConflict {}
 /// Middleware and application code can inspect [`SessionStore::capabilities`]
 /// to distinguish stateful server-side stores (where `destroy_session` and
 /// `clear_store` revoke sessions server-side) from stateless client-side cookie
-/// codecs (where those operations are no-ops).
+/// codecs (where those operations are unsupported).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StoreCapabilities {
@@ -42,7 +42,7 @@ impl StoreCapabilities {
     };
 
     /// Capabilities for a stateless client-side cookie codec where
-    /// `destroy_session` and `clear_store` are no-ops.
+    /// `destroy_session` and `clear_store` return [`crate::SessionError::UnsupportedOperation`].
     pub const CLIENT_SIDE: Self = Self {
         server_side_revocation: false,
         supports_clear_store: false,
@@ -65,7 +65,7 @@ impl StoreCapabilities {
 /// Implemented by [`crate::CookieStore`], (with the default `signed-cookie`
 /// feature) `SignedCookieStore`, and (with the `encrypted-cookie` feature)
 /// `EncryptedCookieStore`. Callers using
-/// a client-side codec directly can avoid async future boxing and the no-op
+/// a client-side codec directly can avoid async dispatch and the unsupported
 /// `destroy_session`/`clear_store` methods on [`SessionStore`].
 pub trait ClientSessionCodec {
     /// Decode and validate a session from a cookie value.
@@ -101,11 +101,9 @@ pub trait ClientSessionCodec {
 pub trait SessionStore {
     /// Returns the operational capabilities of this store.
     ///
-    /// Defaults to [`StoreCapabilities::SERVER_SIDE`]. Stateless client-side
-    /// cookie stores override this to return [`StoreCapabilities::CLIENT_SIDE`].
-    fn capabilities(&self) -> StoreCapabilities {
-        StoreCapabilities::SERVER_SIDE
-    }
+    /// Choose [`StoreCapabilities::SERVER_SIDE`] only when implementing both
+    /// deletion operations. Cookie codecs use [`StoreCapabilities::CLIENT_SIDE`].
+    fn capabilities(&self) -> StoreCapabilities;
 
     /// Get a session from the storage backend.
     ///
@@ -153,19 +151,33 @@ pub trait SessionStore {
     }
 
     /// Remove a session from the session store
-    fn destroy_session(&self, session: Session) -> impl Future<Output = Result> + Send;
+    ///
+    /// Stateless cookie stores return [`crate::SessionError::UnsupportedOperation`].
+    /// On logout, expire the browser cookie. Its copies remain valid until expiry.
+    fn destroy_session(&self, _session: Session) -> impl Future<Output = Result> + Send {
+        std::future::ready(Err(crate::SessionError::UnsupportedOperation(
+            "destroy_session",
+        )))
+    }
 
     /// Empties the entire store, destroying all sessions
-    fn clear_store(&self) -> impl Future<Output = Result> + Send;
+    ///
+    /// Check [`StoreCapabilities::supports_clear_store`] before clearing.
+    /// Stateless cookie stores return [`crate::SessionError::UnsupportedOperation`].
+    fn clear_store(&self) -> impl Future<Output = Result> + Send {
+        std::future::ready(Err(crate::SessionError::UnsupportedOperation(
+            "clear_store",
+        )))
+    }
 }
 
 /// Object-safe dynamic-dispatch adapter for [`SessionStore`].
 ///
 /// [`SessionStore`] uses native `impl Future + Send` methods to avoid per-call
 /// heap allocations in generic callers. When type erasure is required (such as
-/// `Arc<dyn DynSessionStore>` or `Box<dyn DynSessionStore>`), use this trait;
-/// every `T: SessionStore + Send + Sync` implements it automatically, and both
-/// `Box<dyn DynSessionStore>` and `Arc<dyn DynSessionStore>` implement
+/// `Arc<dyn DynSessionStore>`), use this trait;
+/// every `T: SessionStore + Send + Sync` implements it automatically.
+/// The shared adapter `Arc<dyn DynSessionStore>` implements
 /// [`SessionStore`].
 pub trait DynSessionStore: Send + Sync {
     /// Returns the operational capabilities of this store.
@@ -234,32 +246,6 @@ impl<T: SessionStore + Send + Sync> DynSessionStore for T {
 
     fn clear_store(&self) -> Pin<Box<dyn Future<Output = Result> + Send + '_>> {
         Box::pin(SessionStore::clear_store(self))
-    }
-}
-
-impl SessionStore for Box<dyn DynSessionStore> {
-    fn capabilities(&self) -> StoreCapabilities {
-        (**self).capabilities()
-    }
-
-    async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
-        (**self).load_session(cookie_value).await
-    }
-
-    async fn store_session(&self, session: Session) -> Result<Option<String>> {
-        (**self).store_session(session).await
-    }
-
-    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
-        (**self).touch_session(session).await
-    }
-
-    async fn destroy_session(&self, session: Session) -> Result {
-        (**self).destroy_session(session).await
-    }
-
-    async fn clear_store(&self) -> Result {
-        (**self).clear_store().await
     }
 }
 

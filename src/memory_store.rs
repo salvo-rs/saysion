@@ -186,6 +186,10 @@ impl std::fmt::Debug for MemoryStore {
 }
 
 impl SessionStore for MemoryStore {
+    fn capabilities(&self) -> crate::StoreCapabilities {
+        crate::StoreCapabilities::SERVER_SIDE
+    }
+
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie_value)?;
         tracing::debug!("loading session by id `{}`", id);

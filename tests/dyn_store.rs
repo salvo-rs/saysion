@@ -16,22 +16,34 @@ async fn roundtrip_store<S: SessionStore>(store: &S) -> saysion::Result {
         .await?
         .expect("store loads session");
     assert_eq!(loaded.get::<String>("user").as_deref(), Some("bob"));
-    store.destroy_session(loaded).await?;
     if store.capabilities().is_server_side() {
+        store.destroy_session(loaded).await?;
         assert!(store.load_session(cookie).await?.is_none());
+        store.clear_store().await?;
+    } else {
+        assert!(matches!(
+            store.destroy_session(loaded).await,
+            Err(saysion::SessionError::UnsupportedOperation(
+                "destroy_session"
+            ))
+        ));
+        assert!(matches!(
+            store.clear_store().await,
+            Err(saysion::SessionError::UnsupportedOperation("clear_store"))
+        ));
+        assert!(store.load_session(cookie).await?.is_some());
     }
-    store.clear_store().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn dyn_session_store_works_via_box_and_arc() -> saysion::Result {
-    let boxed: Box<dyn DynSessionStore> = Box::new(MemoryStore::new());
+async fn shared_dynamic_adapter_preserves_store_capabilities() -> saysion::Result {
+    let server: Arc<dyn DynSessionStore> = Arc::new(MemoryStore::new());
     assert_eq!(
-        SessionStore::capabilities(&boxed),
+        SessionStore::capabilities(&server),
         StoreCapabilities::SERVER_SIDE
     );
-    roundtrip_store(&boxed).await?;
+    roundtrip_store(&server).await?;
 
     let shared: Arc<dyn DynSessionStore> = Arc::new(CookieStore::new());
     assert_eq!(

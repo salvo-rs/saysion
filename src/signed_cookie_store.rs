@@ -33,7 +33,8 @@ const MAX_BINARY_LEN: usize = (MAX_VALUE_LEN - PREFIX.len()) / 4 * 3;
 ///
 /// Signing provides integrity, **not encryption**. Session contents are readable
 /// by clients. Use a server-side store for confidential data or immediate
-/// revocation: `destroy_session` and `clear_store` are no-ops, and removing a
+/// revocation: `destroy_session` and `clear_store` return
+/// [`crate::SessionError::UnsupportedOperation`]. Removing a
 /// browser cookie does not revoke copies. Set a finite expiry for sessions.
 /// Saving a locally destroyed session returns [`crate::SessionConflict`]
 /// instead of signing another value; this does not revoke older values.
@@ -206,14 +207,6 @@ impl SessionStore for SignedCookieStore {
 
     async fn store_session(&self, session: Session) -> Result<Option<String>> {
         self.encode_session(session)
-    }
-
-    async fn destroy_session(&self, _session: Session) -> Result {
-        Ok(())
-    }
-
-    async fn clear_store(&self) -> Result {
-        Ok(())
     }
 }
 

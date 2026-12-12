@@ -227,6 +227,10 @@ macro_rules! impl_sqlx_session_store {
         }
 
         impl crate::SessionStore for $Store {
+            fn capabilities(&self) -> crate::StoreCapabilities {
+                crate::StoreCapabilities::SERVER_SIDE
+            }
+
             async fn load_session(&self, cookie_value: String) -> crate::Result<Option<Session>> {
                 let id = Session::id_from_cookie_value(&cookie_value)?;
                 let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(self.sql.load.as_str()))

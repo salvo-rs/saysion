@@ -24,6 +24,8 @@ pub enum SessionError {
         /// Human-readable description of the exceeded limit.
         message: String,
     },
+    /// The selected store cannot perform the requested operation.
+    UnsupportedOperation(&'static str),
     /// Invalid configuration or argument supplied to a session or store API.
     InvalidInput(String),
     /// JSON serialization or deserialization failed.
@@ -122,7 +124,8 @@ impl SessionError {
             ))]
             Self::Sqlx(err) => (err as &dyn Any).downcast_ref::<E>(),
             Self::Backend(err) => err.downcast_ref::<E>(),
-            Self::InvalidToken(_)
+            Self::UnsupportedOperation(_)
+            | Self::InvalidToken(_)
             | Self::PayloadTooLarge { .. }
             | Self::InvalidInput(_)
             | Self::Codec(_) => None,
@@ -139,6 +142,9 @@ impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Conflict(err) => err.fmt(f),
+            Self::UnsupportedOperation(operation) => {
+                write!(f, "session store does not support {operation}")
+            }
             Self::InvalidToken(msg) | Self::InvalidInput(msg) | Self::Codec(msg) => {
                 f.write_str(msg)
             }
@@ -183,7 +189,8 @@ impl std::error::Error for SessionError {
             ))]
             Self::Sqlx(err) => Some(err),
             Self::Backend(err) => Some(err.as_ref()),
-            Self::InvalidToken(_)
+            Self::UnsupportedOperation(_)
+            | Self::InvalidToken(_)
             | Self::PayloadTooLarge { .. }
             | Self::InvalidInput(_)
             | Self::Codec(_) => None,

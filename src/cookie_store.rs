@@ -25,7 +25,8 @@ const MAX_BINARY_LEN: usize = MAX_VALUE_LEN / 4 * 3;
 /// personal data. Middleware must still budget for cookie names, attributes,
 /// and any outer signature.
 ///
-/// `destroy_session` and `clear_store` are no-ops. Removing a browser cookie
+/// `destroy_session` and `clear_store` return
+/// [`crate::SessionError::UnsupportedOperation`]. Removing a browser cookie
 /// does not revoke a copied value: it can be replayed until its authenticated
 /// expiry. Use a server-side store when immediate revocation is required.
 /// Saving a locally destroyed session returns [`crate::SessionConflict`]
@@ -145,14 +146,6 @@ impl SessionStore for CookieStore {
 
     async fn store_session(&self, session: Session) -> Result<Option<String>> {
         self.encode_session(session)
-    }
-
-    async fn destroy_session(&self, _session: Session) -> Result {
-        Ok(())
-    }
-
-    async fn clear_store(&self) -> Result {
-        Ok(())
     }
 }
 
