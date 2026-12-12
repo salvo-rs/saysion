@@ -212,16 +212,11 @@ impl SessionStore for MemoryStore {
     }
 
     async fn store_session(&self, session: Session) -> Result<Option<String>> {
-        tracing::debug!("storing session by id `{}`", session.id());
-        let attempt = session.persistence_attempt()?;
-        let (snapshot, revision) = session.persistence_snapshot();
+        let ((snapshot, revision), origin, mut write) = session
+            .begin_store_write(false, |source| Ok(source.persistence_snapshot()))
+            .await?;
         let target_id = snapshot.id().to_owned();
-        let mut write = session.begin_backend_write(&attempt.origin, false).await?;
-        let origin = if attempt.origin.is_none() {
-            None
-        } else {
-            session.persistence_origin()?
-        };
+        tracing::debug!("storing session by id `{}`", target_id);
         let target_idx = shard_index(&target_id);
         let cross_shard_origin = origin
             .as_deref()

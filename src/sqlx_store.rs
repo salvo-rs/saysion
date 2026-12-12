@@ -245,27 +245,27 @@ macro_rules! impl_sqlx_session_store {
             }
 
             async fn store_session(&self, session: Session) -> crate::Result<Option<String>> {
-                let captured = session.serialize_json()?;
-                if let Some(max_bytes) = $max_json_bytes
-                    && captured.json.len() > max_bytes
-                {
-                    return Err(crate::SessionError::payload_too_large(
-                        max_bytes,
-                        format!(
-                            "serialized MySQL session exceeds the TEXT limit of {max_bytes} bytes"
-                        ),
-                    ));
-                }
-                // Any local size rejection above has not attempted a backend
-                // write, so it must not consume a fresh session's insert authority.
-                let attempt = session.persistence_attempt()?;
-                let origin = attempt.origin.clone();
+                let (captured, origin, write) = session
+                    .begin_store_write(true, |source| {
+                        let captured = source.serialize_json()?;
+                        if let Some(max_bytes) = $max_json_bytes
+                            && captured.json.len() > max_bytes
+                        {
+                            return Err(crate::SessionError::payload_too_large(
+                                max_bytes,
+                                format!(
+                                    "serialized MySQL session exceeds the TEXT limit of {max_bytes} bytes"
+                                ),
+                            ));
+                        }
+                        Ok(captured)
+                    })
+                    .await?;
                 let id = captured.id;
                 let json = captured.json;
                 let principal = captured.principal;
                 let revision = captured.revision;
                 let expires = expiry_unix(captured.expiry);
-                let write = session.begin_backend_write(&origin, true).await?;
                 if let Some(origin) = origin.as_deref().filter(|origin| *origin != id.as_str()) {
                     let mut tx = self.pool.begin().await?;
                     let removed = sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))

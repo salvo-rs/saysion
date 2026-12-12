@@ -175,12 +175,9 @@ impl SessionStore for MongoDbStore {
     }
 
     async fn store_session(&self, session: Session) -> Result<Option<String>> {
-        let attempt = session.persistence_attempt()?;
-        let origin = attempt.origin.clone();
-        if session.is_destroyed() {
-            return Err(crate::SessionConflict.into());
-        }
-        let captured = session.serialize_json()?;
+        let (captured, origin, mut write) = session
+            .begin_store_write(true, |source| Ok(source.serialize_json()?))
+            .await?;
         let id = captured.id;
         tracing::debug!("storing session by id `{}`", id);
         let expires_at = captured.expiry.as_ref().map(expiry_datetime);
@@ -192,7 +189,6 @@ impl SessionStore for MongoDbStore {
             touched: None,
         };
         let revision = captured.revision;
-        let mut write = session.begin_backend_write(&origin, true).await?;
         if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != id) {
             // Standalone MongoDB has no multi-document transactions. Insert the
             // replacement before deleting the source so concurrent

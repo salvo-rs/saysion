@@ -976,6 +976,25 @@ impl Session {
         self
     }
 
+    // Capture the target and revision together, including any local payload
+    // checks, before consuming a fresh lineage's only insert attempt. Remote
+    // writes may outlive their future and require conservative cancellation.
+    pub(crate) async fn begin_store_write<T>(
+        &self,
+        can_outlive_future: bool,
+        capture: impl FnOnce(&Self) -> crate::Result<T>,
+    ) -> crate::Result<(T, Option<String>, crate::SessionWriteGuard)> {
+        if self.is_destroyed() {
+            return Err(crate::SessionConflict.into());
+        }
+        let captured = capture(self)?;
+        let origin = self.persistence_attempt()?.origin;
+        let write = self
+            .begin_backend_write(&origin, can_outlive_future)
+            .await?;
+        Ok((captured, origin, write))
+    }
+
     pub(crate) async fn begin_backend_write(
         &self,
         origin: &Option<String>,
@@ -2232,6 +2251,29 @@ mod persistence_tests {
         assert!(editor.data_changed());
         assert_eq!(saved.get::<u64>("value"), Some(1));
         assert_eq!(editor.get::<u64>("value"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn local_rejection_keeps_insert_authority_until_a_write_starts() -> crate::Result {
+        let session = Session::new();
+        let retry = session.clone();
+        let rejected = session
+            .begin_store_write(true, |source| {
+                let _captured = source.serialize_json()?;
+                Err::<(), _>(crate::SessionError::payload_too_large(
+                    1,
+                    "too large".to_owned(),
+                ))
+            })
+            .await;
+        assert!(rejected.is_err());
+        let (snapshot, origin, _guard) = retry
+            .begin_store_write(true, |source| Ok(source.serialize_json()?))
+            .await?;
+        assert!(origin.is_none());
+        assert_eq!(snapshot.id, retry.id());
+        assert!(session.persistence_attempt().is_err());
+        Ok(())
     }
 
     #[test]
