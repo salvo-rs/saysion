@@ -50,7 +50,11 @@ fn canonical_base64_validation_is_retained_for_fixed_size_tokens() {
     trailing_bits.replace_range(85..86, "B");
     assert!(matches!(
         Session::id_from_cookie_value(&trailing_bits),
-        Err(base64::DecodeError::InvalidLastSymbol(85, b'B'))
+        Err(base64::DecodeError::InvalidLastSymbol {
+            offset: 85,
+            symbol: b'B',
+            ..
+        })
     ));
 }
 
