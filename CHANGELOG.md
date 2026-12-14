@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1 — 2026-12-14
+
+### Dependencies
+
+- Align `rand` (`0.10`), `base64` (`0.23`), `sha2` (`0.11`), `hmac` (`0.13`), and `chacha20poly1305` (`0.11`) with the `salvo` workspace to eliminate duplicate cryptography and randomness stacks. (#85)
+
 ## 0.6.0 — 2026-12-12
 
 ### Breaking changes
