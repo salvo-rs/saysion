@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use chacha20poly1305::aead::{AeadInPlace, Tag};
+use chacha20poly1305::aead::{AeadInOut, Tag};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
-use rand::RngCore;
+use rand::Rng;
 
 use crate::{ClientSessionCodec, Result, Session, SessionStore, StoreCapabilities};
 
@@ -147,14 +147,18 @@ impl ClientSessionCodec for EncryptedCookieStore {
         }
         let (header, ciphertext) = bytes.split_at_mut(HEADER_LEN);
         let (nonce_bytes, tag_bytes) = header.split_at(NONCE_LEN);
-        let nonce = XNonce::from_slice(nonce_bytes);
-        let tag = Tag::<XChaCha20Poly1305>::from_slice(tag_bytes);
+        let Ok(nonce) = XNonce::try_from(nonce_bytes) else {
+            return Ok(None);
+        };
+        let Ok(tag) = Tag::<XChaCha20Poly1305>::try_from(tag_bytes) else {
+            return Ok(None);
+        };
         let aad = self.aad();
 
         let plaintext = if self.fallback_ciphers.is_empty() {
             if self
                 .cipher
-                .decrypt_in_place_detached(nonce, &aad, ciphertext, tag)
+                .decrypt_inout_detached(&nonce, &aad, ciphertext.into(), &tag)
                 .is_err()
             {
                 return Ok(None);
@@ -167,7 +171,7 @@ impl ClientSessionCodec for EncryptedCookieStore {
                 candidate.clear();
                 candidate.extend_from_slice(ciphertext);
                 if cipher
-                    .decrypt_in_place_detached(nonce, &aad, &mut candidate, tag)
+                    .decrypt_inout_detached(&nonce, &aad, candidate.as_mut_slice().into(), &tag)
                     .is_ok()
                 {
                     ciphertext.copy_from_slice(&candidate);
@@ -207,11 +211,12 @@ impl ClientSessionCodec for EncryptedCookieStore {
             let len = payload.len();
             let (nonce_buf, tag_buf) = header_buf.split_at_mut(NONCE_LEN);
             rand::rng().fill_bytes(nonce_buf);
-            let nonce = XNonce::from_slice(nonce_buf);
+            let nonce = XNonce::try_from(&*nonce_buf)
+                .map_err(|_| crate::SessionError::codec("invalid session AEAD nonce length"))?;
             let aad = self.aad();
             let tag = self
                 .cipher
-                .encrypt_in_place_detached(nonce, &aad, &mut payload_buf[..len])
+                .encrypt_inout_detached(&nonce, &aad, (&mut payload_buf[..len]).into())
                 .map_err(|_| crate::SessionError::codec("session AEAD encryption failed"))?;
             tag_buf.copy_from_slice(tag.as_slice());
             (len, revision)
