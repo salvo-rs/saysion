@@ -94,6 +94,10 @@ end
 return 1";
 const TOUCH_SHA1: &str = "84457e66c5b1e78ca6721cda1d6677fbc065ce0f";
 
+fn is_no_script_error(error: &redis::RedisError) -> bool {
+    error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn eval_touch(
     conn: &mut ConnectionManager,
@@ -121,7 +125,7 @@ async fn eval_touch(
         .query_async(conn)
         .await;
     match result {
-        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+        Err(error) if is_no_script_error(&error) => {
             redis::cmd("EVAL")
                 .arg(TOUCH_LUA)
                 .arg(1)
@@ -172,7 +176,7 @@ async fn eval_rotate(
         .query_async(conn)
         .await;
     match result {
-        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+        Err(error) if is_no_script_error(&error) => {
             redis::cmd("EVAL")
                 .arg(ROTATE_LUA)
                 .arg(3)
@@ -336,7 +340,7 @@ async fn eval_store(
         .query_async(conn)
         .await;
     match result {
-        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+        Err(error) if is_no_script_error(&error) => {
             redis::cmd("EVAL")
                 .arg(STORE_LUA)
                 .arg(2)
@@ -372,7 +376,7 @@ async fn eval_destroy(
         .query_async(conn)
         .await;
     match result {
-        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+        Err(error) if is_no_script_error(&error) => {
             redis::cmd("EVAL")
                 .arg(DESTROY_LUA)
                 .arg(1)
@@ -447,9 +451,9 @@ impl RedisStore {
 
     /// Create a store with explicit connection, response timeout and retry settings.
     ///
-    /// The default manager has no connection or response timeout. Applications
-    /// should choose deadlines appropriate for their request budget; an outer
-    /// request deadline can also bound the complete operation, including retries.
+    /// Applications can customize or disable the default connection and response
+    /// timeouts via [`ConnectionManagerConfig`]; an outer request deadline can
+    /// also bound the complete operation, including retries.
     pub async fn new_with_config(client: Client, config: ConnectionManagerConfig) -> Result<Self> {
         let conn = ConnectionManager::new_with_config(client, config).await?;
         Ok(Self::from_connection_manager(conn))

@@ -118,18 +118,19 @@ Sessions with an expiry are stored using `SET ... PX <milliseconds>`, rounding
 positive fractional milliseconds upward. Redis evicts them automatically;
 loading also validates the precise expiry recorded in the session.
 
-The default Redis connection manager has no connection or response timeout.
-Set both explicitly for your request budget, or pass an existing configured
-manager with `RedisStore::from_connection_manager`. An outer request deadline
-can additionally bound the full operation, including reconnection and retries.
+`ConnectionManagerConfig` configures connection, response timeout, and retry
+deadlines (pass `Some(duration)` to customize or `None` to disable a timeout),
+or pass an existing configured manager with `RedisStore::from_connection_manager`.
+An outer request deadline can additionally bound the full operation, including
+reconnection and retries.
 
 ```rust
 use std::time::Duration;
 use redis::aio::ConnectionManagerConfig;
 
 let config = ConnectionManagerConfig::new()
-    .set_connection_timeout(Duration::from_secs(2))
-    .set_response_timeout(Duration::from_millis(250));
+    .set_connection_timeout(Some(Duration::from_secs(2)))
+    .set_response_timeout(Some(Duration::from_millis(250)));
 let store = saysion::RedisStore::new_with_config(
     redis::Client::open("redis://127.0.0.1:6379")?,
     config,
