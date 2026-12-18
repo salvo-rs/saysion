@@ -1,6 +1,6 @@
 #![cfg(feature = "sqlx-sqlite")]
 
-use saysion::time::OffsetDateTime;
+use saysion::jiff::Timestamp;
 use saysion::{Session, SessionStore, SqlxSqliteStore};
 use sqlx::AssertSqlSafe;
 
@@ -66,7 +66,7 @@ async fn cleanup_upgrades_existing_tables_and_uses_the_expiry_index() {
         "EXPLAIN QUERY PLAN SELECT id FROM saysion_sessions \
          WHERE expires IS NOT NULL AND expires < ? ORDER BY expires, id LIMIT ?",
     )
-    .bind(OffsetDateTime::now_utc().unix_timestamp())
+    .bind(Timestamp::now().as_second())
     .bind(100_i64)
     .fetch_all(&pool)
     .await
@@ -82,7 +82,7 @@ async fn cleanup_batches_are_bounded_and_preserve_live_rows() {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     let store = SqlxSqliteStore::new(pool.clone());
     store.migrate().await.unwrap();
-    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let now = Timestamp::now().as_second();
     let mut transaction = pool.begin().await.unwrap();
     for index in 0..1_012 {
         let expiry = match index {

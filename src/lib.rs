@@ -81,6 +81,7 @@ pub use cookie_store::CookieStore;
 pub use encrypted_cookie_store::EncryptedCookieStore;
 pub use error::SessionError;
 pub use expired_store::ExpiredSessionStore;
+pub use jiff;
 pub use memory_store::MemoryStore;
 #[cfg(feature = "mongodb")]
 pub use mongodb_store::MongoDbStore;
@@ -101,4 +102,3 @@ pub use sqlx_store::SqlxMySqlStore;
 pub use sqlx_store::SqlxPostgresStore;
 #[cfg(feature = "sqlx-sqlite")]
 pub use sqlx_store::SqlxSqliteStore;
-pub use time;

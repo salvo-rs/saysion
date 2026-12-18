@@ -12,7 +12,7 @@ fn metadata_only_edits_require_persistence() {
     session.reset_data_changed();
     assert!(!session.data_changed());
 
-    let expiry = time::OffsetDateTime::now_utc() + time::Duration::HOUR;
+    let expiry = saysion::jiff::Timestamp::now() + saysion::jiff::SignedDuration::from_hours(1);
     session.set_expiry(expiry);
     assert!(session.data_changed());
     session.reset_data_changed();
@@ -48,7 +48,7 @@ async fn clones_share_regenerated_identity_expiry_and_outgoing_cookie() -> saysi
     // Simulate passing a cloned Session handle into an auth helper that rotates
     // identity (Session Fixation defense) and sets an updated expiry.
     let mut auth_clone = parent.clone();
-    let expiry = time::OffsetDateTime::now_utc() + time::Duration::HOUR;
+    let expiry = saysion::jiff::Timestamp::now() + saysion::jiff::SignedDuration::from_hours(1);
     auth_clone.regenerate();
     auth_clone.set_expiry(expiry);
     auth_clone.insert("user_id", 42_u64)?;
@@ -76,7 +76,7 @@ async fn metadata_only_expiry_changes_are_saved() -> saysion::Result {
     let store = MemoryStore::new();
     let cookie = store.store_session(Session::new()).await?.unwrap();
     let mut session = store.load_session(cookie.clone()).await?.unwrap();
-    let expiry = time::OffsetDateTime::now_utc() + time::Duration::HOUR;
+    let expiry = saysion::jiff::Timestamp::now() + saysion::jiff::SignedDuration::from_hours(1);
     session.set_expiry(expiry);
     assert!(session.needs_persist());
     store.store_session(session).await?;
@@ -130,7 +130,8 @@ async fn save_completion_uses_captured_identity_and_preserves_later_clone_edits(
 
     let pending = loaded.prepare_save()?;
     let pending_guard = pending.begin_write().await?;
-    expiry_editor.set_expiry(time::OffsetDateTime::now_utc() + time::Duration::HOUR);
+    expiry_editor
+        .set_expiry(saysion::jiff::Timestamp::now() + saysion::jiff::SignedDuration::from_hours(1));
     assert!(pending.complete_with_guard(pending_guard)?.is_none());
     assert!(
         expiry_editor.data_changed(),

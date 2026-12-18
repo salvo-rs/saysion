@@ -334,7 +334,8 @@ async fn trusted_load_checks_identity_expiry_and_isolates_existing_clones() -> R
     loaded.destroy();
     assert!(!decoded.is_destroyed());
     assert!(decoded.clone().prepare_save().is_err());
-    decoded.set_expiry(saysion::time::OffsetDateTime::now_utc() - saysion::time::Duration::SECOND);
+    decoded
+        .set_expiry(saysion::jiff::Timestamp::now() - saysion::jiff::SignedDuration::from_secs(1));
     assert!(decoded.validate_loaded(&cookie)?.is_none());
     Ok(())
 }

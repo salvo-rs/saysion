@@ -252,7 +252,8 @@ async fn sqlite_touch_session_renews_expiry_without_overwriting_concurrent_data(
     writer.insert("cart", vec!["keyboard", "mouse"])?;
     assert!(store.store_session(writer).await?.is_none());
 
-    let new_expiry = saysion::time::OffsetDateTime::now_utc() + Duration::from_secs(600);
+    let new_expiry =
+        saysion::jiff::Timestamp::now() + saysion::jiff::SignedDuration::from_secs(600);
     stale_reader.set_expiry(new_expiry);
     stale_reader.insert("unsaved_local", 123)?;
     let observer = stale_reader.clone();
@@ -285,7 +286,8 @@ async fn sqlite_touch_session_renews_expiry_without_overwriting_concurrent_data(
         .execute(&pool)
         .await?;
     let mut from_reordered = store.load_session(cookie.clone()).await?.unwrap();
-    let fallback_expiry = saysion::time::OffsetDateTime::now_utc() + Duration::from_secs(900);
+    let fallback_expiry =
+        saysion::jiff::Timestamp::now() + saysion::jiff::SignedDuration::from_secs(900);
     from_reordered.set_expiry(fallback_expiry);
     assert!(store.touch_session(from_reordered).await?.is_none());
     let after_fallback = store.load_session(cookie.clone()).await?.unwrap();

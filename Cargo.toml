@@ -26,7 +26,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 blake3 = "1"
 async-lock = "3"
-time = { version = "0.3.47", features = ["serde"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
 tracing = "0.1"
 
 # Security floors for shared transitive dependencies. Keep these constraints in
