@@ -222,8 +222,8 @@ impl From<base64::DecodeError> for SessionError {
     }
 }
 
-impl From<time::error::ConversionRange> for SessionError {
-    fn from(err: time::error::ConversionRange) -> Self {
+impl From<jiff::Error> for SessionError {
+    fn from(err: jiff::Error) -> Self {
         Self::InvalidInput(err.to_string())
     }
 }

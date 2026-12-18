@@ -16,8 +16,8 @@
 
 use std::sync::Arc;
 
+use jiff::Timestamp;
 use sqlx::{AssertSqlSafe, SqlSafeStr};
-use time::OffsetDateTime;
 
 use crate::Session;
 
@@ -57,14 +57,18 @@ fn principal_index_name(table: &str) -> String {
     format!("saysion_principal_{}", &hash.as_str()[..16])
 }
 
-fn now_unix() -> i64 {
-    OffsetDateTime::now_utc().unix_timestamp()
+fn unix_seconds(ts: Timestamp) -> i64 {
+    ts.as_second() - i64::from(ts.subsec_nanosecond() < 0)
 }
 
-fn expiry_unix(expiry: Option<OffsetDateTime>) -> Option<i64> {
+fn now_unix() -> i64 {
+    unix_seconds(Timestamp::now())
+}
+
+fn expiry_unix(expiry: Option<Timestamp>) -> Option<i64> {
     // Keep the existing seconds schema. Loads include this entire second and
     // validate the exact timestamp from the serialized session afterward.
-    expiry.map(|e| e.unix_timestamp())
+    expiry.map(unix_seconds)
 }
 
 fn parse_session(json: &str, cookie_value: &str) -> crate::Result<Option<Session>> {
@@ -107,7 +111,7 @@ async fn finish_touch<T>(
 
 fn touch_prefix_args(
     id: &str,
-    expiry: Option<OffsetDateTime>,
+    expiry: Option<Timestamp>,
 ) -> crate::Result<(String, String, String)> {
     let id_json = serde_json::to_string(id)?;
     let expiry_json = serde_json::to_string(&expiry)?;

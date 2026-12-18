@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use saysion::{ExpiredSessionStore, MemoryStore, Session, SessionStore};
 
 async fn drain_expired<S: ExpiredSessionStore + Sync>(
@@ -19,7 +17,7 @@ async fn drain_expired<S: ExpiredSessionStore + Sync>(
 #[tokio::test]
 async fn generic_expired_store_scheduler_drains_memory_store() -> saysion::Result {
     let store = MemoryStore::new();
-    let past = saysion::time::OffsetDateTime::now_utc() - Duration::from_secs(5);
+    let past = saysion::jiff::Timestamp::now() - saysion::jiff::SignedDuration::from_secs(5);
     for _ in 0..5 {
         let mut expired = Session::new();
         expired.set_expiry(past);
@@ -45,7 +43,7 @@ async fn generic_expired_store_scheduler_drains_sqlite_store() -> saysion::Resul
     let store = saysion::SqlxSqliteStore::new(pool);
     store.migrate().await?;
 
-    let past = saysion::time::OffsetDateTime::now_utc() - Duration::from_secs(5);
+    let past = saysion::jiff::Timestamp::now() - saysion::jiff::SignedDuration::from_secs(5);
     for _ in 0..4 {
         let mut expired = Session::new();
         expired.set_expiry(past);

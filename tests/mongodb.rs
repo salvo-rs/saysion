@@ -148,8 +148,8 @@ async fn mongodb_lookup_filters_expired_documents_before_ttl_purge() {
         .insert_one(doc! {
             "_id": expired_id,
             "expires_at": BsonDateTime::from_millis(
-                (saysion::time::OffsetDateTime::now_utc() - Duration::from_secs(5))
-                    .unix_timestamp()
+                (saysion::jiff::Timestamp::now() - saysion::jiff::SignedDuration::from_secs(5))
+                    .as_second()
                     * 1000
             ),
             "session": "not-valid-json-if-fetched",

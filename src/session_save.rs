@@ -12,7 +12,7 @@ use crate::{Result, Session, SessionConflict};
 #[derive(Clone)]
 pub struct SessionSnapshot {
     id: String,
-    expiry: Option<time::OffsetDateTime>,
+    expiry: Option<jiff::Timestamp>,
     principal: Option<String>,
     data: Arc<HashMap<String, RawJson>>,
 }
@@ -43,7 +43,7 @@ impl std::fmt::Debug for SessionSnapshot {
 impl SessionSnapshot {
     pub(crate) fn new(
         id: String,
-        expiry: Option<time::OffsetDateTime>,
+        expiry: Option<jiff::Timestamp>,
         principal: Option<String>,
         data: Arc<HashMap<String, RawJson>>,
     ) -> Self {
@@ -61,7 +61,7 @@ impl SessionSnapshot {
     }
 
     /// The captured expiry to store alongside the serialized data.
-    pub fn expiry(&self) -> Option<&time::OffsetDateTime> {
+    pub fn expiry(&self) -> Option<&jiff::Timestamp> {
         self.expiry.as_ref()
     }
 

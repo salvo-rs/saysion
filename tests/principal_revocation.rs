@@ -78,7 +78,7 @@ fn cookie_stores_decode_legacy_three_field_postcard_and_roundtrip_principal() ->
     #[derive(serde::Serialize)]
     struct LegacyThreeFieldCookie<'a> {
         id: &'a str,
-        expiry: Option<time::OffsetDateTime>,
+        expiry: Option<saysion::jiff::Timestamp>,
         data: HashMap<&'a str, &'a str>,
     }
 

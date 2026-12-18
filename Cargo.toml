@@ -26,7 +26,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 blake3 = "1"
 async-lock = "3"
-time = { version = "0.3.47", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 tracing = "0.1"
 
 # Security floors for shared transitive dependencies. Keep these constraints in
@@ -43,7 +43,7 @@ tokio = { version = "1.53.3", default-features = false, optional = true }
 
 # Optional backends
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"], optional = true }
-redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"], optional = true }
+redis = { version = "1", default-features = false, features = ["tokio-comp", "connection-manager"], optional = true }
 mongodb = { version = "3", optional = true }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio"], optional = true }
 
@@ -62,4 +62,4 @@ sqlx-mysql = ["sqlx", "sqlx/mysql-rsa", "dep:rsa", "sqlx/tls-rustls-ring-webpki"
 all-features = true
 
 [dev-dependencies]
-tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "time", "sync"] }
+tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "time", "sync", "io-util", "net"] }

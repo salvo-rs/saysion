@@ -119,7 +119,7 @@ async fn redis_expired_write_removes_key_instead_of_persisting_it() {
     let observer = session.clone();
     session.insert("updated", true).unwrap();
 
-    let past = saysion::time::OffsetDateTime::now_utc() - Duration::from_secs(1);
+    let past = saysion::jiff::Timestamp::now() - saysion::jiff::SignedDuration::from_secs(1);
     session.set_expiry(past);
     assert!(store.store_session(session).await.unwrap().is_none());
     assert!(

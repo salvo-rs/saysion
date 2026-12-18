@@ -37,7 +37,7 @@ fn main() -> saysion::Result {
     let cloned_snapshot: SessionSnapshot = snapshot.clone();
     assert_eq!(cloned_snapshot.id(), snapshot.id());
     let _captured_value: Option<&str> = cloned_snapshot.get_raw("user_id");
-    let _captured_expiry = cloned_snapshot.expiry();
+    let _captured_expiry: Option<&saysion::jiff::Timestamp> = cloned_snapshot.expiry();
     assert!(pending.origin().is_none());
     // No backend write is performed here, so do not complete this token.
     // Type-check completion, trusted loading, and source-aware deletion too.

@@ -20,10 +20,14 @@ fn shard_index(id: &str) -> usize {
     ((hash ^ (hash >> 32)) as usize) & (SHARD_COUNT - 1)
 }
 
+fn floor_unix_sec(ts: jiff::Timestamp) -> i64 {
+    ts.as_second() - i64::from(ts.subsec_nanosecond() < 0)
+}
+
 #[derive(Default)]
 struct MemoryShard {
     records: HashMap<Arc<str>, Session>,
-    expiries: BTreeSet<(time::OffsetDateTime, Arc<str>)>,
+    expiries: BTreeSet<(jiff::Timestamp, Arc<str>)>,
     principals: HashMap<Arc<str>, HashSet<Arc<str>>>,
 }
 
@@ -31,7 +35,7 @@ impl MemoryShard {
     fn earliest_unix_sec(&self) -> i64 {
         self.expiries
             .first()
-            .map_or(i64::MAX, |(expiry, _)| expiry.unix_timestamp())
+            .map_or(i64::MAX, |(expiry, _)| floor_unix_sec(*expiry))
     }
 
     fn insert(&mut self, id: &str, session: Session) -> Option<Session> {
@@ -84,7 +88,7 @@ impl MemoryShard {
 
     fn expired_candidates(
         &self,
-        now: time::OffsetDateTime,
+        now: jiff::Timestamp,
         limit: usize,
         #[cfg(test)] examined: &std::sync::atomic::AtomicUsize,
     ) -> Vec<Arc<str>> {
@@ -373,7 +377,7 @@ impl MemoryStore {
             )));
         }
         tracing::debug!("cleaning up memory store...");
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         let candidates = self.expired_candidates(now, limit as usize).await;
         tracing::debug!("found {} expired sessions", candidates.len());
         Ok(self.remove_expired_candidates(&candidates, now).await)
@@ -381,10 +385,10 @@ impl MemoryStore {
 
     async fn expired_candidates(
         &self,
-        now: time::OffsetDateTime,
+        now: jiff::Timestamp,
         limit: usize,
     ) -> Vec<(usize, Arc<str>)> {
-        let now_sec = now.unix_timestamp();
+        let now_sec = floor_unix_sec(now);
         let mut candidates = Vec::new();
         for (idx, slot) in self.inner.shards.iter().enumerate() {
             let remaining = limit - candidates.len();
@@ -411,7 +415,7 @@ impl MemoryStore {
     async fn remove_expired_candidates(
         &self,
         candidates: &[(usize, Arc<str>)],
-        now: time::OffsetDateTime,
+        now: jiff::Timestamp,
     ) -> u64 {
         let mut count = 0;
         let mut cursor = 0;
@@ -477,12 +481,12 @@ impl MemoryStore {
     /// # Example
     /// ```rust
     /// # use saysion::{MemoryStore, Session, SessionStore};
-    /// # use std::time::Duration;
+    /// # use saysion::jiff::{SignedDuration, Timestamp};
     /// # #[tokio::main]
     /// # async fn main() -> saysion::Result {
     /// let store = MemoryStore::new();
     /// let mut expired = Session::new();
-    /// expired.set_expiry(saysion::time::OffsetDateTime::now_utc() - Duration::from_secs(1));
+    /// expired.set_expiry(Timestamp::now() - SignedDuration::from_secs(1));
     /// store.store_session(expired).await?;
     /// store.store_session(Session::new()).await?;
     /// assert_eq!(store.count().await, 2);
@@ -490,7 +494,7 @@ impl MemoryStore {
     /// # Ok(()) }
     /// ```
     pub async fn count_active(&self) -> usize {
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         let mut active = 0;
         for slot in &self.inner.shards {
             let state = slot.lock.read().await;
@@ -601,14 +605,14 @@ mod tests {
     fn cleanup_cutoff_keeps_equal_timestamps_and_removes_past_ones() {
         let mut state = MemoryShard::default();
         let counter = std::sync::atomic::AtomicUsize::new(0);
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         let mut session = Session::new();
         session.set_expiry(now);
         let id = session.id();
         state.insert(&id, session);
         assert!(state.expired_candidates(now, 10, &counter).is_empty());
         assert_eq!(
-            state.expired_candidates(now + time::Duration::NANOSECOND, 10, &counter),
+            state.expired_candidates(now + jiff::SignedDuration::from_nanos(1), 10, &counter),
             vec![Arc::<str>::from(id.as_str())]
         );
     }
@@ -616,7 +620,7 @@ mod tests {
     #[tokio::test]
     async fn cleanup_default_and_explicit_limits_bound_inspection_and_removal() -> Result {
         let store = MemoryStore::new();
-        let expiry = time::OffsetDateTime::now_utc() - Duration::from_secs(1);
+        let expiry = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         for _ in 0..1_007 {
             let mut session = Session::new();
             session.set_expiry(expiry);
@@ -641,10 +645,10 @@ mod tests {
     #[tokio::test]
     async fn overlapping_cleanup_batches_do_not_delete_additional_records() -> Result {
         let store = MemoryStore::new();
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         for _ in 0..5 {
             let mut session = Session::new();
-            session.set_expiry(now - Duration::from_secs(1));
+            session.set_expiry(now - jiff::SignedDuration::from_secs(1));
             test_insert_raw_record(&store, &session.id(), session.snapshot()).await;
         }
         // Model both callers selecting before either gets the removal lock.
@@ -663,17 +667,17 @@ mod tests {
     #[tokio::test]
     async fn cleanup_does_not_scan_large_live_or_permanent_record_sets() -> Result {
         let store = MemoryStore::new();
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         for _ in 0..20_000 {
             let mut live = Session::new();
-            live.set_expiry(now + Duration::from_secs(3_600));
+            live.set_expiry(now + jiff::SignedDuration::from_secs(3_600));
             test_insert_raw_record(&store, &live.id(), live.snapshot()).await;
             let permanent = Session::new();
             test_insert_raw_record(&store, &permanent.id(), permanent.snapshot()).await;
         }
         for _ in 0..3 {
             let mut expired = Session::new();
-            expired.set_expiry(now - Duration::from_secs(1));
+            expired.set_expiry(now - jiff::SignedDuration::from_secs(1));
             test_insert_raw_record(&store, &expired.id(), expired.snapshot()).await;
         }
         assert_eq!(store.count().await, 40_003);
@@ -709,7 +713,7 @@ mod tests {
         let old_id = session.id();
         let old_cookie = store.store_session(session).await?.unwrap();
         let mut loaded = store.load_session(old_cookie.clone()).await?.unwrap();
-        loaded.set_expiry(old_expiry + Duration::from_secs(3_600));
+        loaded.set_expiry(old_expiry + jiff::SignedDuration::from_secs(3_600));
         store.store_session(loaded).await?;
         {
             let slot = &store.inner.shards[shard_index(&old_id)];
@@ -791,7 +795,7 @@ mod tests {
         let store = MemoryStore::new();
         let mut session = Session::new();
         session.insert("large", "x".repeat(1 << 20))?;
-        session.set_expiry(time::OffsetDateTime::now_utc() - Duration::from_secs(1));
+        session.set_expiry(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1));
         let cookie = store.store_session(session).await?.unwrap();
         let before = crate::session::SNAPSHOT_CALLS.with(|calls| calls.get());
         for _ in 0..3 {
@@ -854,9 +858,9 @@ mod tests {
     #[tokio::test]
     async fn cleanup_rechecks_renewed_candidates_before_removal() -> Result {
         let store = MemoryStore::new();
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         let mut session = Session::new();
-        session.set_expiry(now + Duration::from_secs(3_600));
+        session.set_expiry(now + jiff::SignedDuration::from_secs(3_600));
         let mut renewed = session.clone();
         let cookie = store.store_session(session).await?.unwrap();
         // Model expiry while an already-loaded request is still running.
@@ -864,7 +868,7 @@ mod tests {
             let slot = &store.inner.shards[shard_index(&renewed.id())];
             let mut state = slot.lock.write().await;
             let mut expired = state.remove(&renewed.id()).unwrap();
-            expired.set_expiry(now - Duration::from_secs(1));
+            expired.set_expiry(now - jiff::SignedDuration::from_secs(1));
             state.insert(&renewed.id(), expired);
             slot.sync_earliest(&state);
         }
@@ -872,7 +876,7 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].1.as_ref(), renewed.id());
 
-        renewed.set_expiry(now + Duration::from_secs(3_600));
+        renewed.set_expiry(now + jiff::SignedDuration::from_secs(3_600));
         store.store_session(renewed).await?;
         assert_eq!(store.remove_expired_candidates(&candidates, now).await, 0);
 
@@ -885,14 +889,14 @@ mod tests {
     #[tokio::test]
     async fn cleanup_removes_expired_sessions_across_batches() -> Result {
         let store = MemoryStore::new();
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         for _ in 0..(CLEANUP_BATCH_SIZE + 1) {
             let mut session = Session::new();
-            session.set_expiry(now - Duration::from_secs(1));
+            session.set_expiry(now - jiff::SignedDuration::from_secs(1));
             test_insert_raw_record(&store, &session.id(), session.snapshot()).await;
         }
         let mut live = Session::new();
-        live.set_expiry(now + Duration::from_secs(3_600));
+        live.set_expiry(now + jiff::SignedDuration::from_secs(3_600));
         let live_cookie = store.store_session(live).await?.unwrap();
         let permanent_cookie = store.store_session(Session::new()).await?.unwrap();
 

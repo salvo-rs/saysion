@@ -287,7 +287,7 @@ mod tests {
         assert!(!loaded.data_changed());
 
         let mut expired = Session::new();
-        expired.set_expiry(time::OffsetDateTime::now_utc() - Duration::from_secs(1));
+        expired.set_expiry(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1));
         let expired_cookie = store.store_session(expired).await?.unwrap();
         assert!(store.load_session(expired_cookie).await?.is_none());
         Ok(())

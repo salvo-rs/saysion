@@ -78,6 +78,10 @@ async fn structured_session_error_variants_and_downcasting() -> saysion::Result 
     // InvalidInput
     let err = MemoryStore::new().cleanup_batch(0).await.unwrap_err();
     assert!(matches!(err, SessionError::InvalidInput(_)));
+    let jiff_err: SessionError = saysion::jiff::Timestamp::from_nanosecond(i128::MAX)
+        .unwrap_err()
+        .into();
+    assert!(matches!(jiff_err, SessionError::InvalidInput(_)));
 
     // Custom boxed backend error
     let io_err = std::io::Error::other("simulated backend outage");

@@ -94,6 +94,10 @@ end
 return 1";
 const TOUCH_SHA1: &str = "84457e66c5b1e78ca6721cda1d6677fbc065ce0f";
 
+fn is_no_script_error(error: &redis::RedisError) -> bool {
+    error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn eval_touch(
     conn: &mut ConnectionManager,
@@ -121,7 +125,7 @@ async fn eval_touch(
         .query_async(conn)
         .await;
     match result {
-        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+        Err(error) if is_no_script_error(&error) => {
             redis::cmd("EVAL")
                 .arg(TOUCH_LUA)
                 .arg(1)
@@ -172,7 +176,7 @@ async fn eval_rotate(
         .query_async(conn)
         .await;
     match result {
-        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+        Err(error) if is_no_script_error(&error) => {
             redis::cmd("EVAL")
                 .arg(ROTATE_LUA)
                 .arg(3)
@@ -291,14 +295,14 @@ local removed = redis.call('UNLINK', unpack(keys))\n\
 return {removed, #members}\n";
 
 fn now_unix_millis() -> i64 {
-    let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
-    i64::try_from(nanos / 1_000_000).unwrap_or(0)
+    let nanos = jiff::Timestamp::now().as_nanosecond();
+    i64::try_from(nanos.div_euclid(1_000_000)).unwrap_or(0)
 }
 
-fn principal_score(expiry: Option<time::OffsetDateTime>) -> i64 {
+fn principal_score(expiry: Option<jiff::Timestamp>) -> i64 {
     match expiry {
         Some(ts) => {
-            let millis = ts.unix_timestamp_nanos().div_euclid(1_000_000);
+            let millis = ts.as_nanosecond().div_euclid(1_000_000);
             i64::try_from(millis)
                 .unwrap_or(PERMANENT_PRINCIPAL_SCORE - 1)
                 .min(PERMANENT_PRINCIPAL_SCORE - 1)
@@ -336,7 +340,7 @@ async fn eval_store(
         .query_async(conn)
         .await;
     match result {
-        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+        Err(error) if is_no_script_error(&error) => {
             redis::cmd("EVAL")
                 .arg(STORE_LUA)
                 .arg(2)
@@ -372,7 +376,7 @@ async fn eval_destroy(
         .query_async(conn)
         .await;
     match result {
-        Err(error) if error.kind() == redis::ErrorKind::NoScriptError => {
+        Err(error) if is_no_script_error(&error) => {
             redis::cmd("EVAL")
                 .arg(DESTROY_LUA)
                 .arg(1)
@@ -447,9 +451,9 @@ impl RedisStore {
 
     /// Create a store with explicit connection, response timeout and retry settings.
     ///
-    /// The default manager has no connection or response timeout. Applications
-    /// should choose deadlines appropriate for their request budget; an outer
-    /// request deadline can also bound the complete operation, including retries.
+    /// Applications can customize or disable the default connection and response
+    /// timeouts via [`ConnectionManagerConfig`]; an outer request deadline can
+    /// also bound the complete operation, including retries.
     pub async fn new_with_config(client: Client, config: ConnectionManagerConfig) -> Result<Self> {
         let conn = ConnectionManager::new_with_config(client, config).await?;
         Ok(Self::from_connection_manager(conn))
@@ -1111,7 +1115,7 @@ mod tests {
         async fn expired_saves_preserve_conflict_and_revision_contracts() -> crate::Result {
             let mock = spawn_mock_redis().await?;
             let store = RedisStore::from_url(&mock.url).await?;
-            let past = time::OffsetDateTime::now_utc() - Duration::from_secs(5);
+            let past = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
 
             // 1. Fresh already-expired session must not DEL an unowned colliding key,
             // and when uncollided it must acknowledge its revision cleanly.
@@ -1159,7 +1163,7 @@ mod tests {
         async fn rotation_caches_evalsha_and_validates_expired_rotations() -> crate::Result {
             let mock = spawn_mock_redis().await?;
             let store = RedisStore::from_url(&mock.url).await?;
-            let past = time::OffsetDateTime::now_utc() - Duration::from_secs(5);
+            let past = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
 
             // First rotation triggers EVALSHA -> NOSCRIPT -> EVAL, caching the script.
             let first_cookie = store.store_session(Session::new()).await?.unwrap();
@@ -1214,7 +1218,7 @@ mod tests {
             writer.insert("cart", vec!["book", "pen"])?;
             assert!(store.store_session(writer).await?.is_none());
 
-            let extended = time::OffsetDateTime::now_utc() + Duration::from_secs(600);
+            let extended = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(600);
             reader.set_expiry(extended);
             reader.insert("unsaved_local_draft", "ignore_me")?;
             let local_observer = reader.clone();

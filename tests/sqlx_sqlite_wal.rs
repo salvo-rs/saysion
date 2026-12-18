@@ -22,7 +22,7 @@ async fn connect_wal_enables_wal_mode_and_supports_concurrent_cleanup() -> saysi
         raw_pool.close().await;
         assert_eq!(mode.to_ascii_lowercase(), "wal");
 
-        let past = saysion::time::OffsetDateTime::now_utc() - Duration::from_secs(5);
+        let past = saysion::jiff::Timestamp::now() - saysion::jiff::SignedDuration::from_secs(5);
         let mut expired = Session::new();
         expired.set_expiry(past);
         store.store_session(expired).await?;

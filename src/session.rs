@@ -5,9 +5,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use jiff::Timestamp;
 use rand::Rng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use time::OffsetDateTime as DateTime;
 
 const SERVER_COOKIE_BYTES: usize = 64;
 const SERVER_COOKIE_ENCODED_LEN: usize = SERVER_COOKIE_BYTES.div_ceil(3) * 4;
@@ -75,7 +75,7 @@ impl<'de> Deserialize<'de> for RawJson {
 #[derive(Default, Debug)]
 struct SessionData {
     id: Option<String>,
-    expiry: Option<DateTime>,
+    expiry: Option<Timestamp>,
     // Lazily generated for a fresh session. Rotation replaces it in place.
     initial_identity: OnceLock<(String, String)>,
     values: Arc<HashMap<String, RawJson>>,
@@ -155,14 +155,14 @@ const JSON_FORMAT_VERSION: u8 = 2;
 // postcard keep the 3-field `(id, expiry, data)` wire layout.
 struct WireSession<'a> {
     id: &'a str,
-    expiry: Option<DateTime>,
+    expiry: Option<Timestamp>,
     data: &'a HashMap<String, RawJson>,
     principal: Option<&'a str>,
 }
 
 pub(crate) fn serialize_wire_session<S: Serializer>(
     id: &str,
-    expiry: Option<DateTime>,
+    expiry: Option<Timestamp>,
     data: &HashMap<String, RawJson>,
     principal: Option<&str>,
     serializer: S,
@@ -204,7 +204,7 @@ impl Serialize for WireSession<'_> {
 #[derive(Deserialize)]
 struct OwnedJsonWireSession {
     id: String,
-    expiry: Option<DateTime>,
+    expiry: Option<Timestamp>,
     data: HashMap<String, RawJson>,
     #[serde(default)]
     v: Option<u8>,
@@ -215,7 +215,7 @@ struct OwnedJsonWireSession {
 #[derive(Deserialize)]
 struct OwnedBinaryWireSession {
     id: String,
-    expiry: Option<DateTime>,
+    expiry: Option<Timestamp>,
     data: HashMap<String, RawJson>,
     principal: Option<String>,
 }
@@ -223,7 +223,7 @@ struct OwnedBinaryWireSession {
 #[derive(Deserialize)]
 struct LegacyBinaryWireSession {
     id: String,
-    expiry: Option<DateTime>,
+    expiry: Option<Timestamp>,
     data: HashMap<String, RawJson>,
 }
 
@@ -353,7 +353,7 @@ pub(crate) struct PersistenceAttempt {
 /// ```
 pub struct Session {
     unshared_id: Option<String>,
-    unshared_expiry: Option<DateTime>,
+    unshared_expiry: Option<Timestamp>,
     unshared_principal: Option<String>,
     unshared_cookie: OutgoingCookie,
     unshared_metadata_changed: AtomicBool,
@@ -475,7 +475,7 @@ impl Default for Session {
 ))]
 pub(crate) struct SerializedJson {
     pub(crate) id: String,
-    pub(crate) expiry: Option<DateTime>,
+    pub(crate) expiry: Option<Timestamp>,
     pub(crate) principal: Option<String>,
     pub(crate) json: String,
     pub(crate) revision: SaveRevision,
@@ -498,7 +498,7 @@ impl SerializedJson {
 ))]
 pub(crate) struct PreparedTouch {
     pub(crate) id: String,
-    pub(crate) expiry: Option<DateTime>,
+    pub(crate) expiry: Option<Timestamp>,
     pub(crate) origin: Option<String>,
 }
 
@@ -509,8 +509,8 @@ impl PreparedTouch {
     }
 }
 
-fn expires_in_from(expiry: Option<DateTime>) -> Option<std::time::Duration> {
-    let dur = expiry? - DateTime::now_utc();
+fn expires_in_from(expiry: Option<Timestamp>) -> Option<std::time::Duration> {
+    let dur = expiry?.duration_since(Timestamp::now());
     if dur.is_negative() {
         None
     } else {
@@ -534,7 +534,7 @@ fn generate_server_identity() -> (String, String) {
 impl Session {
     fn from_wire_parts(
         id: String,
-        expiry: Option<DateTime>,
+        expiry: Option<Timestamp>,
         data: HashMap<String, RawJson>,
         principal: Option<String>,
     ) -> Self {
@@ -648,7 +648,7 @@ impl Session {
     fn snapshot_values_with(
         &self,
         id: String,
-        expiry: Option<DateTime>,
+        expiry: Option<Timestamp>,
         principal: Option<String>,
         values: Arc<HashMap<String, RawJson>>,
     ) -> Self {
@@ -1059,10 +1059,7 @@ impl Session {
                     "stored session ID does not match cookie",
                 ));
             }
-            if data
-                .expiry
-                .is_some_and(|expiry| expiry < DateTime::now_utc())
-            {
+            if data.expiry.is_some_and(|expiry| expiry < Timestamp::now()) {
                 return Ok(None);
             }
             if self.is_destroyed() {
@@ -1616,7 +1613,7 @@ impl Session {
     /// assert!(session.expiry().is_some());
     /// # Ok(()) }
     /// ```
-    pub fn expiry(&self) -> Option<DateTime> {
+    pub fn expiry(&self) -> Option<Timestamp> {
         match self.shared.get() {
             Some(shared) => {
                 shared
@@ -1630,7 +1627,7 @@ impl Session {
     }
 
     #[cfg(feature = "mongodb")]
-    pub(crate) fn set_expiry_for_load(&mut self, expiry: Option<DateTime>) {
+    pub(crate) fn set_expiry_for_load(&mut self, expiry: Option<Timestamp>) {
         if let Some(shared) = self.shared.get() {
             let mut data = shared
                 .data
@@ -1655,11 +1652,11 @@ impl Session {
     /// # async fn main() -> saysion::Result {
     /// let mut session = Session::new();
     /// assert_eq!(None, session.expiry());
-    /// session.set_expiry(time::OffsetDateTime::now_utc());
+    /// session.set_expiry(saysion::jiff::Timestamp::now());
     /// assert!(session.expiry().is_some());
     /// # Ok(()) }
     /// ```
-    pub fn set_expiry(&mut self, expiry: DateTime) {
+    pub fn set_expiry(&mut self, expiry: Timestamp) {
         if let Some(shared) = self.shared.get() {
             let mut data = shared
                 .data
@@ -1708,8 +1705,8 @@ impl Session {
     /// supported range. The existing expiry and change tracking are preserved
     /// on error; an excessive TTL never turns the session into a permanent one.
     pub fn try_expire_in(&mut self, ttl: std::time::Duration) -> crate::Result {
-        let ttl = time::Duration::try_from(ttl)?;
-        let expiry = DateTime::now_utc().checked_add(ttl).ok_or_else(|| {
+        let ttl = jiff::SignedDuration::try_from(ttl)?;
+        let expiry = Timestamp::now().checked_add(ttl).map_err(|_| {
             crate::SessionError::invalid_input("session expiry exceeds the supported date range")
         })?;
         self.set_expiry(expiry);
@@ -1738,7 +1735,7 @@ impl Session {
     /// ```
     pub fn is_expired(&self) -> bool {
         match self.expiry() {
-            Some(expiry) => expiry < DateTime::now_utc(),
+            Some(expiry) => expiry < Timestamp::now(),
             None => false,
         }
     }
@@ -2172,7 +2169,7 @@ mod persistence_tests {
     #[test]
     fn shared_metadata_replaces_old_versions_and_preserves_external_snapshots() {
         let mut session = Session::new();
-        let initial = time::OffsetDateTime::now_utc();
+        let initial = Timestamp::now();
         session.set_expiry(initial);
         let mut sibling = session.clone();
         let first_id = session.id();
@@ -2181,13 +2178,13 @@ mod persistence_tests {
 
         for index in 1..=10_000 {
             sibling.regenerate();
-            sibling.set_expiry(initial + time::Duration::seconds(index));
+            sibling.set_expiry(initial + jiff::SignedDuration::from_secs(index));
         }
         assert_eq!(session.id(), sibling.id());
         assert_ne!(session.id(), first_id);
         assert_eq!(
             session.expiry(),
-            Some(initial + time::Duration::seconds(10_000))
+            Some(initial + jiff::SignedDuration::from_secs(10_000))
         );
         assert_eq!(first_expiry, Some(initial));
         assert_eq!(snapshot.id(), first_id);

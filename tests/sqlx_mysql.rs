@@ -131,7 +131,7 @@ async fn mysql_migration_is_idempotent_and_cleanup_is_bounded() {
     let pool = sqlx::MySqlPool::connect(&url()).await.unwrap();
     let table = format!(
         "saysion_cleanup_{}",
-        saysion::time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        saysion::jiff::Timestamp::now().as_nanosecond()
     );
     let store = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
     store.migrate().await.unwrap();
@@ -144,7 +144,7 @@ async fn mysql_migration_is_idempotent_and_cleanup_is_bounded() {
             "INSERT INTO {table} (id, expires, session) VALUES (?, ?, '{{}}')"
         )))
         .bind(format!("expired-{index}"))
-        .bind(saysion::time::OffsetDateTime::now_utc().unix_timestamp() - 60)
+        .bind(saysion::jiff::Timestamp::now().as_second() - 60)
         .execute(&pool)
         .await
         .unwrap();

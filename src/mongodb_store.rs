@@ -11,21 +11,21 @@ use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_COLLECTION: &str = "saysion_sessions";
 
-fn expiry_datetime(expiry: &time::OffsetDateTime) -> BsonDateTime {
+fn expiry_datetime(expiry: &jiff::Timestamp) -> BsonDateTime {
     // Round up so MongoDB's TTL monitor cannot delete a still-valid session.
-    let millis =
-        expiry.unix_timestamp() * 1000 + i64::from(expiry.nanosecond().div_ceil(1_000_000));
-    BsonDateTime::from_millis(millis)
+    let nanos = expiry.as_nanosecond();
+    let millis = nanos.div_euclid(1_000_000) + i128::from(nanos.rem_euclid(1_000_000) != 0);
+    BsonDateTime::from_millis(i64::try_from(millis).expect("timestamp millis fit in i64"))
 }
 
-fn cutoff_datetime(now: &time::OffsetDateTime) -> BsonDateTime {
+fn cutoff_datetime(now: &jiff::Timestamp) -> BsonDateTime {
     // Round down so sub-millisecond sessions within the current millisecond are
     // still fetched and checked precisely by Session::validate_loaded.
-    let millis = now.unix_timestamp() * 1000 + i64::from(now.nanosecond() / 1_000_000);
-    BsonDateTime::from_millis(millis)
+    let millis = now.as_nanosecond().div_euclid(1_000_000);
+    BsonDateTime::from_millis(i64::try_from(millis).expect("timestamp millis fit in i64"))
 }
 
-fn lookup_filter(id: &str, now: &time::OffsetDateTime) -> mongodb::bson::Document {
+fn lookup_filter(id: &str, now: &jiff::Timestamp) -> mongodb::bson::Document {
     doc! {
         "_id": id,
         "$or": [
@@ -64,7 +64,7 @@ impl std::fmt::Debug for MongoDbStore {
 
 #[derive(Serialize, Deserialize)]
 struct TouchedExpiry {
-    expiry: Option<time::OffsetDateTime>,
+    expiry: Option<jiff::Timestamp>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,7 +162,7 @@ impl SessionStore for MongoDbStore {
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie_value)?;
         tracing::debug!("loading session by id `{}`", id);
-        let filter = lookup_filter(&id, &time::OffsetDateTime::now_utc());
+        let filter = lookup_filter(&id, &jiff::Timestamp::now());
         let found = self
             .coll()
             .find_one(filter)
@@ -300,7 +300,7 @@ mod tests {
             (-1, 0),
             (-1_000_001, -1),
         ] {
-            let expiry = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap();
+            let expiry = jiff::Timestamp::from_nanosecond(nanos).unwrap();
             assert_eq!(expiry_datetime(&expiry).timestamp_millis(), millis);
         }
     }
@@ -318,20 +318,18 @@ mod tests {
             (-1_000_000, -1),
             (-1_000_001, -2),
         ] {
-            let now = time::OffsetDateTime::from_unix_timestamp_nanos(now_nanos).unwrap();
+            let now = jiff::Timestamp::from_nanosecond(now_nanos).unwrap();
             assert_eq!(cutoff_datetime(&now).timestamp_millis(), floor_millis);
             // Any expiry >= now must satisfy expiry_datetime >= cutoff_datetime.
             for delta_nanos in [0, 1, 500_000, 1_000_000] {
-                let expiry =
-                    time::OffsetDateTime::from_unix_timestamp_nanos(now_nanos + delta_nanos)
-                        .unwrap();
+                let expiry = jiff::Timestamp::from_nanosecond(now_nanos + delta_nanos).unwrap();
                 assert!(
                     expiry_datetime(&expiry).timestamp_millis()
                         >= cutoff_datetime(&now).timestamp_millis()
                 );
             }
         }
-        let filter = lookup_filter("session-id", &time::OffsetDateTime::UNIX_EPOCH);
+        let filter = lookup_filter("session-id", &jiff::Timestamp::UNIX_EPOCH);
         assert_eq!(filter.get_str("_id").unwrap(), "session-id");
         assert!(filter.get_array("$or").is_ok());
     }
@@ -346,7 +344,7 @@ mod tests {
         let id = original.id();
         let cookie = original.into_cookie_value().unwrap();
 
-        let extended = time::OffsetDateTime::now_utc() + std::time::Duration::from_millis(300_123);
+        let extended = jiff::Timestamp::now() + jiff::SignedDuration::from_millis(300_123);
         let touched_some = SessionDoc {
             id: id.clone(),
             expires_at: Some(expiry_datetime(&extended)),

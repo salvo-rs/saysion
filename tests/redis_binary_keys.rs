@@ -80,8 +80,8 @@ async fn assert_binary_keys(prefix: &str, pattern: &'static str) -> saysion::Res
     ];
     let mut peer = peer(keys.clone(), pattern).await?;
     let config = ConnectionManagerConfig::new()
-        .set_connection_timeout(Duration::from_secs(2))
-        .set_response_timeout(Duration::from_secs(2));
+        .set_connection_timeout(Some(Duration::from_secs(2)))
+        .set_response_timeout(Some(Duration::from_secs(2)));
     let store = RedisStore::new_with_config(redis::Client::open(peer.url.as_str())?, config)
         .await?
         .with_prefix(prefix);

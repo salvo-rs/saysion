@@ -8,7 +8,6 @@ The ordinary backend dependencies continue to choose the required TLS provider.
 
 | Dependency | Minimum | Reason |
 | --- | --- | --- |
-| `time` | 0.3.47 | [RUSTSEC-2026-0009](https://rustsec.org/advisories/RUSTSEC-2026-0009.html) |
 | `sqlx` | 0.9.1 | First SQLx SQLite driver that accepts the patched bindings |
 | `libsqlite3-sys` | 0.39.0 | Patched bundled SQLite, enabled with `sqlx-sqlite`. [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) |
 | `rsa` | 0.10.0 | Patched RSA implementation for the MySQL driver's public-key authentication. [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) |

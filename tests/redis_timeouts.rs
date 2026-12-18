@@ -83,8 +83,8 @@ async fn assert_response_timeout(store: RedisStore) -> saysion::Result {
 
 fn config() -> ConnectionManagerConfig {
     ConnectionManagerConfig::new()
-        .set_connection_timeout(Duration::from_secs(2))
-        .set_response_timeout(Duration::from_millis(100))
+        .set_connection_timeout(Some(Duration::from_secs(2)))
+        .set_response_timeout(Some(Duration::from_millis(100)))
 }
 
 #[tokio::test]
