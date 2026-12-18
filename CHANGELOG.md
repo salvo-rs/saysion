@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0 — 2026-12-18
+
+### Breaking changes
+
+- Replace `time` with `jiff` v1 (`default-features = false, features = ["std", "serde"]`).
+  `saysion::jiff` replaces `saysion::time`, `Session::expiry()` and `Session::set_expiry()`
+  use `jiff::Timestamp`, `SessionSnapshot::expiry()` returns `Option<&jiff::Timestamp>`,
+  and `SessionError` implements `From<jiff::Error>`. (#86)
+- Upgrade the optional `redis` backend dependency from `0.27` to `1`. (#86)
+
+The minimum supported Rust version remains 1.95. See the
+[0.7 migration guide](docs/migration-0.7.md).
+
+Full changes: https://github.com/salvo-rs/saysion/compare/v0.6.1...v0.7.0
+
 ## 0.6.1 — 2026-12-14
 
 ### Dependencies
