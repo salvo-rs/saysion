@@ -273,26 +273,29 @@ end
 return 1";
 const DESTROY_SHA1: &str = "d6ed88e677285b37e3082dfa2f6046b605f745e4";
 
-// Atomically prune expired members, pop up to ARGV[2] live IDs from the
-// principal ZSET, and UNLINK their session keys without removing concurrent
-// additions made after this batch.
-const PRINCIPAL_DESTROY_LUA: &str = "\
-local pkey = KEYS[1]\n\
-local prefix = ARGV[1]\n\
-local batch = tonumber(ARGV[2])\n\
-local now_ms = tonumber(ARGV[3])\n\
-redis.call('ZREMRANGEBYSCORE', pkey, '-inf', now_ms)\n\
-local members = redis.call('ZRANGE', pkey, 0, batch - 1)\n\
-if #members == 0 then\n\
-    return {0, 0}\n\
-end\n\
-redis.call('ZREM', pkey, unpack(members))\n\
-local keys = {}\n\
-for i = 1, #members do\n\
-    keys[i] = prefix .. members[i]\n\
-end\n\
-local removed = redis.call('UNLINK', unpack(keys))\n\
-return {removed, #members}\n";
+// Capture the eligible IDs once. Reading the live ZSET again after each
+// batch could revoke newly created sessions and chase additions forever.
+const PRINCIPAL_SNAPSHOT_LUA: &str = "
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+return redis.call('ZRANGE', KEYS[1], 0, -1)";
+
+// The session may have changed principal since the snapshot. Recheck
+// membership and unlink in one operation, just like the binding updates.
+const PRINCIPAL_DESTROY_LUA: &str = "
+local keys = {}
+local members = {}
+for i = 2, #ARGV do
+    if redis.call('ZSCORE', KEYS[1], ARGV[i]) then
+        keys[#keys + 1] = ARGV[1] .. ARGV[i]
+        members[#members + 1] = ARGV[i]
+    end
+end
+if #keys == 0 then
+    return 0
+end
+local removed = redis.call('UNLINK', unpack(keys))
+redis.call('ZREM', KEYS[1], unpack(members))
+return removed";
 
 fn now_unix_millis() -> i64 {
     let nanos = jiff::Timestamp::now().as_nanosecond();
@@ -302,7 +305,10 @@ fn now_unix_millis() -> i64 {
 fn principal_score(expiry: Option<jiff::Timestamp>) -> i64 {
     match expiry {
         Some(ts) => {
-            let millis = ts.as_nanosecond().div_euclid(1_000_000);
+            // Expiry is strict (expiry < now). Even an exact millisecond
+            // remains valid at equality. Both the inclusive ZSET prune and
+            // PEXPIREAT must use the first millisecond strictly after it.
+            let millis = ts.as_nanosecond().div_euclid(1_000_000) + 1;
             i64::try_from(millis)
                 .unwrap_or(PERMANENT_PRINCIPAL_SCORE - 1)
                 .min(PERMANENT_PRINCIPAL_SCORE - 1)
@@ -390,20 +396,31 @@ async fn eval_destroy(
     }
 }
 
+async fn principal_snapshot(
+    conn: &mut ConnectionManager,
+    pkey: &str,
+) -> std::result::Result<Vec<String>, redis::RedisError> {
+    redis::cmd("EVAL")
+        .arg(PRINCIPAL_SNAPSHOT_LUA)
+        .arg(1)
+        .arg(pkey)
+        .arg(now_unix_millis())
+        .query_async(conn)
+        .await
+}
+
 async fn eval_principal_destroy_batch(
     conn: &mut ConnectionManager,
     pkey: &str,
     prefix: &str,
-    batch: usize,
-    now_ms: i64,
-) -> std::result::Result<(u64, usize), redis::RedisError> {
+    members: &[String],
+) -> std::result::Result<u64, redis::RedisError> {
     redis::cmd("EVAL")
         .arg(PRINCIPAL_DESTROY_LUA)
         .arg(1)
         .arg(pkey)
         .arg(prefix)
-        .arg(batch)
-        .arg(now_ms)
+        .arg(members)
         .query_async(conn)
         .await
 }
@@ -495,28 +512,20 @@ impl RedisStore {
     /// Destroy all sessions currently indexed under `principal`, returning the
     /// number of live session keys removed.
     ///
-    /// Executes in atomic batched Lua steps (`ZREMRANGEBYSCORE` + `ZRANGE` +
-    /// `ZREM` + `UNLINK`) so expired entries are reclaimed and concurrent
-    /// sessions added for the same principal are preserved.
+    /// Takes one snapshot of the currently indexed IDs, then deletes them in
+    /// atomic batches of up to 256. New IDs created after the snapshot survive,
+    /// as do IDs no longer bound to this principal when their batch runs.
+    /// The snapshot uses memory proportional to this principal's session count.
+    /// Interrupted calls may have removed only part of the snapshot.
     pub async fn destroy_principal(&self, principal: &str) -> Result<u64> {
         let mut conn = self.conn.clone();
         let pkey = self.principal_key(principal);
-        let now_ms = now_unix_millis();
+        let members = principal_snapshot(&mut conn, &pkey).await?;
         let mut removed = 0_u64;
-        loop {
-            let (batch_removed, popped) = eval_principal_destroy_batch(
-                &mut conn,
-                &pkey,
-                &self.prefix,
-                SCAN_BATCH_SIZE,
-                now_ms,
-            )
-            .await?;
-            removed += batch_removed;
-            if popped < SCAN_BATCH_SIZE {
-                return Ok(removed);
-            }
+        for batch in members.chunks(SCAN_BATCH_SIZE) {
+            removed += eval_principal_destroy_batch(&mut conn, &pkey, &self.prefix, batch).await?;
         }
+        Ok(removed)
     }
 
     /// Count sessions using incremental `SCAN` calls.
@@ -838,6 +847,106 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn principal_index_expires_strictly_after_the_session_deadline() {
+        for (nanos, first_expired_ms) in [
+            (-1_000_001, -1),
+            (-1_000_000, 0),
+            (-1, 0),
+            (0, 1),
+            (1, 1),
+            (999_999, 1),
+            (1_000_000, 2),
+            (1_000_001, 2),
+        ] {
+            let expiry = jiff::Timestamp::from_nanosecond(nanos).unwrap();
+            assert_eq!(principal_score(Some(expiry)), first_expired_ms);
+        }
+        assert_eq!(principal_score(None), PERMANENT_PRINCIPAL_SCORE);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn principal_deadline_tracks_redis_store_touch_and_rotation() -> Result {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let store = RedisStore::from_url(&url)
+            .await?
+            .with_prefix(format!("saysion-deadline/{:016x}/", rand::random::<u64>()));
+        let mut conn = store.conn.clone();
+        let key = store.principal_key("alice");
+        let mut session = Session::new();
+        session.set_principal("alice");
+        let mut cookie = None;
+        let base_ms = now_unix_millis() + 60_000;
+        for step in 0..3 {
+            if step == 2 {
+                session.regenerate();
+            }
+            let millis = base_ms + step;
+            let deadline = jiff::Timestamp::from_nanosecond(
+                i128::from(millis) * 1_000_000 + i128::from(step),
+            )?;
+            session.set_expiry(deadline);
+            let id = session.id();
+            if step == 1 {
+                store.touch_session(session).await?;
+            } else {
+                cookie = store.store_session(session).await?;
+            }
+            let score: i64 = conn.zscore(&key, &id).await?;
+            assert_eq!(score, millis + 1);
+            session = store.load_session(cookie.clone().unwrap()).await?.unwrap();
+        }
+        assert_eq!(store.destroy_principal("alice").await?, 1);
+        assert_eq!(store.count().await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn principal_revocation_preserves_additions_and_rebindings_between_batches() -> Result {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let store = RedisStore::from_url(&url)
+            .await?
+            .with_prefix(format!("saysion-revoke/{:016x}/", rand::random::<u64>()));
+        let mut conn = store.conn.clone();
+        let pkey = store.principal_key("alice");
+        let mut cookies = std::collections::HashMap::new();
+        for n in 1..=SCAN_BATCH_SIZE + 2 {
+            let mut session = Session::new();
+            session.set_principal("alice");
+            let id = session.id();
+            cookies.insert(id, store.store_session(session).await?.unwrap());
+            if (SCAN_BATCH_SIZE - 1..=SCAN_BATCH_SIZE + 1).contains(&n) {
+                assert_eq!(principal_snapshot(&mut conn, &pkey).await?.len(), n);
+            }
+        }
+        let snapshot = principal_snapshot(&mut conn, &pkey).await?;
+        let (first, rest) = snapshot.split_at(SCAN_BATCH_SIZE);
+        assert_eq!(
+            eval_principal_destroy_batch(&mut conn, &pkey, &store.prefix, first).await?,
+            256
+        );
+
+        let mut new = Session::new();
+        new.set_principal("alice");
+        let added = store.store_session(new).await?.unwrap();
+        let rebound = cookies[&rest[0]].clone();
+        let mut moved = store.load_session(rebound.clone()).await?.unwrap();
+        moved.set_principal("bob");
+        store.store_session(moved).await?;
+        assert_eq!(
+            eval_principal_destroy_batch(&mut conn, &pkey, &store.prefix, rest).await?,
+            1
+        );
+        assert!(store.load_session(added).await?.is_some());
+        assert!(store.load_session(rebound).await?.is_some());
+        assert_eq!(store.destroy_principal("alice").await?, 1);
+        assert_eq!(store.destroy_principal("bob").await?, 1);
+        assert_eq!(store.count().await?, 0);
+        Ok(())
+    }
 
     #[test]
     fn redis_ttl_rounds_up_to_milliseconds() {

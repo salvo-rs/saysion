@@ -308,6 +308,31 @@ impl SessionStore for MemoryStore {
         Ok(session.into_cookie_value())
     }
 
+    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+        let Some(touch) = session.prepare_touch()? else {
+            return self.store_session(session).await;
+        };
+        let mut write = session.begin_backend_write(&touch.origin, false).await?;
+        let slot = &self.inner.shards[shard_index(&touch.id)];
+        let mut state = slot.lock.write().await;
+        // A load may still hold a clone of the stored record. Replace it with
+        // an independent snapshot of the latest data and principal, preserving
+        // both across a stale reader's expiry-only update.
+        let current = state
+            .records
+            .get(touch.id.as_str())
+            .ok_or(crate::SessionConflict)?;
+        let mut renewed = current.snapshot();
+        renewed.set_expiry_for_load(touch.expiry);
+        write.finish()?;
+        let previous = state.insert(&touch.id, renewed.mark_loaded());
+        slot.sync_earliest(&state);
+        drop(state);
+        drop(previous);
+        session.mark_persisted();
+        Ok(session.into_cookie_value())
+    }
+
     async fn destroy_session(&self, mut session: Session) -> Result {
         tracing::debug!("destroying session by id `{}`", session.id());
         let deletion = session.begin_delete().await?;

@@ -134,11 +134,10 @@ pub trait SessionStore {
     ///
     /// Sliding-expiration middleware that extends a session's lifetime on read-only
     /// requests should call `touch_session` instead of [`Self::store_session`] when
-    /// only expiry metadata changed. Built-in server-side database and cache stores
-    /// (`SqlxPostgresStore`, `SqlxSqliteStore`, `SqlxMySqlStore`, `MongoDbStore`,
-    /// and `RedisStore`) update the backend TTL and serialized expiry in place,
-    /// avoiding full payload transfers and preventing stale read-only requests from
-    /// clobbering concurrent `data` writes.
+    /// only expiry metadata changed. All built-in server-side stores, including
+    /// [`crate::MemoryStore`], preserve the latest persisted data and principal
+    /// when touching an existing record. Custom stores that use the default
+    /// implementation save a complete snapshot instead.
     ///
     /// Fresh or rotated sessions automatically fall back to [`Self::store_session`].
     /// A removed or superseded record returns [`SessionConflict`]. Unsaved `data`

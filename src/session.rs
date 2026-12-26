@@ -488,14 +488,6 @@ impl SerializedJson {
     }
 }
 
-#[cfg(any(
-    test,
-    feature = "redis",
-    feature = "mongodb",
-    feature = "sqlx-postgres",
-    feature = "sqlx-sqlite",
-    feature = "sqlx-mysql"
-))]
 pub(crate) struct PreparedTouch {
     pub(crate) id: String,
     pub(crate) expiry: Option<Timestamp>,
@@ -809,14 +801,6 @@ impl Session {
         Ok(origin)
     }
 
-    #[cfg(any(
-        test,
-        feature = "redis",
-        feature = "mongodb",
-        feature = "sqlx-postgres",
-        feature = "sqlx-sqlite",
-        feature = "sqlx-mysql"
-    ))]
     pub(crate) fn prepare_touch(&self) -> crate::Result<Option<PreparedTouch>> {
         if self.is_destroyed() {
             return Err(crate::SessionConflict.into());
@@ -1628,7 +1612,6 @@ impl Session {
         }
     }
 
-    #[cfg(feature = "mongodb")]
     pub(crate) fn set_expiry_for_load(&mut self, expiry: Option<Timestamp>) {
         if let Some(shared) = self.shared.get() {
             let mut data = shared
