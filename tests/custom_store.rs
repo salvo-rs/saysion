@@ -123,6 +123,24 @@ async fn same_lineage_deletion_waits_for_an_accepted_first_write() -> Result {
 }
 
 #[tokio::test]
+async fn a_superseded_rotation_rejected_before_guard_creation_allows_deletion() -> Result {
+    let store = CustomStore::default();
+    let cookie = store.store_session(Session::new()).await?.unwrap();
+    let mut current = store.load_session(cookie).await?.unwrap();
+    current.regenerate();
+    let pending = current.clone().prepare_save()?;
+    current.regenerate();
+    store.store_session(current.clone()).await?;
+
+    // The pending token names a different target from the confirmed one.
+    let error = pending.begin_write().await.unwrap_err();
+    assert!(error.downcast_ref::<SessionConflict>().is_some());
+    store.destroy_session(current).await?;
+    assert!(store.records.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelling_a_guard_before_io_does_not_promise_successful_deletion() -> Result {
     let session = Session::new();
     let mut observer = session.clone();

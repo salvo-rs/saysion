@@ -27,6 +27,7 @@ impl Lifecycle {
         shared: Arc<SessionShared>,
         receipt: Option<Arc<()>>,
         uncertain_on_drop: bool,
+        validate_origin: impl FnOnce() -> Result,
     ) -> Result<SessionWriteGuard> {
         let state = self.lock_target().lock_arc().await;
         if state.uncertain {
@@ -35,6 +36,9 @@ impl Lifecycle {
         if shared.destroy.load(Ordering::Acquire) {
             return Err(SessionConflict.into());
         }
+        // The origin may have changed while waiting. A local rejection cannot
+        // leave a write in flight, so validate before arming the drop guard.
+        validate_origin()?;
         Ok(SessionWriteGuard {
             state,
             shared,

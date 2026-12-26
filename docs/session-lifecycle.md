@@ -17,11 +17,19 @@ fails. Redis uses a two-key Lua script: deployments need EVAL permission, and
 both keys must occupy the same hash slot if a cluster-aware client is added in
 the future. The current ConnectionManager client targets standalone Redis.
 
-MongoDB also supports standalone servers, which have no multi-document
-transactions. Rotation deletes the original first and then inserts the new
-record. An insertion failure leaves the original credential revoked; discard
-that session and start a fresh authentication flow rather than retrying the
-old identity. There is an availability gap between the two writes.
+MongoDB rotation uses two writes so it also works on standalone servers.
+The store inserts the replacement first, then deletes the original. Both
+records can exist between writes. If MongoDB rejects the insert, the store
+does not attempt to delete the original, so its cookie may still be valid.
+If deleting the original fails or finds no record, the store tries to remove
+the replacement and returns the original error or `SessionConflict`. A failed
+cleanup emits a warning and may leave the replacement behind.
+
+Cancellation or an ambiguous network error can leave either write unconfirmed.
+Do not treat a failed rotation as confirmation of logout. Discard the failed
+session, check the backend for both identities and revoke any remaining records
+when logout is required. If you cannot establish the result, require fresh
+authentication and apply the application's account-level revocation policy.
 
 These guarantees concern a particular persisted ID. Revoking every descendant
 of an already completed rotation, or all sessions belonging to an account,
@@ -46,6 +54,10 @@ first write therefore cannot issue a new usable cookie after coordinated
 deletion has completed. Native stores remove a newly written target when
 destruction wins during I/O. MemoryStore uses the same lock order as remote
 stores: lifecycle guard first, store lock second.
+
+When a queued rotation finds that a sibling already replaced its source,
+the local check returns `SessionConflict` before issuing a write guard. This
+rejection leaves coordinated deletion of the confirmed replacement available.
 
 An interrupted creation or rotation may have reached the backend. The shared
 lifecycle records this uncertain outcome, and later coordinated deletion of

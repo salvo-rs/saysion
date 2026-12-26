@@ -950,18 +950,20 @@ impl Session {
         let target_id = captured_id.unwrap_or_else(|| self.id());
         let can_create = origin.as_deref() != Some(target_id.as_str());
         let shared = Arc::clone(self.shared());
-        let guard = shared
+        shared
             .lifecycle
             .write(
                 Arc::clone(&shared),
                 receipt,
                 can_create && can_outlive_future,
+                || {
+                    if origin.is_some() && self.persistence_origin()? != *origin {
+                        return Err(crate::SessionConflict.into());
+                    }
+                    Ok(())
+                },
             )
-            .await?;
-        if origin.is_some() && self.persistence_origin()? != *origin {
-            return Err(crate::SessionConflict.into());
-        }
-        Ok(guard)
+            .await
     }
 
     /// Prepare an immutable snapshot for a server-side store write.
