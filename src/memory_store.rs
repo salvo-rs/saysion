@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_lock::RwLock;
 
+use crate::session_store::record_result;
 use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const SHARD_COUNT: usize = 64;
@@ -195,8 +196,29 @@ impl SessionStore for MemoryStore {
     }
 
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+        record_result("memory", "load", self.load_inner(cookie_value).await)
+    }
+
+    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+        record_result("memory", "store", self.store_inner(session).await)
+    }
+
+    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+        record_result("memory", "touch", self.touch_inner(session).await)
+    }
+
+    async fn destroy_session(&self, session: Session) -> Result {
+        record_result("memory", "destroy", self.destroy_inner(session).await)
+    }
+
+    async fn clear_store(&self) -> Result {
+        record_result("memory", "clear", self.clear_inner().await)
+    }
+}
+
+impl MemoryStore {
+    async fn load_inner(&self, cookie_value: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie_value)?;
-        tracing::debug!("loading session by id `{}`", id);
         let slot = &self.inner.shards[shard_index(&id)];
         let record = {
             let state = slot.lock.read().await;
@@ -215,12 +237,11 @@ impl SessionStore for MemoryStore {
         }
     }
 
-    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+    async fn store_inner(&self, session: Session) -> Result<Option<String>> {
         let ((snapshot, revision), origin, mut write) = session
             .begin_store_write(false, |source| Ok(source.persistence_snapshot()))
             .await?;
         let target_id = snapshot.id().to_owned();
-        tracing::debug!("storing session by id `{}`", target_id);
         let target_idx = shard_index(&target_id);
         let cross_shard_origin = origin
             .as_deref()
@@ -308,9 +329,9 @@ impl SessionStore for MemoryStore {
         Ok(session.into_cookie_value())
     }
 
-    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+    async fn touch_inner(&self, session: Session) -> Result<Option<String>> {
         let Some(touch) = session.prepare_touch()? else {
-            return self.store_session(session).await;
+            return self.store_inner(session).await;
         };
         let mut write = session.begin_backend_write(&touch.origin, false).await?;
         let slot = &self.inner.shards[shard_index(&touch.id)];
@@ -333,8 +354,7 @@ impl SessionStore for MemoryStore {
         Ok(session.into_cookie_value())
     }
 
-    async fn destroy_session(&self, mut session: Session) -> Result {
-        tracing::debug!("destroying session by id `{}`", session.id());
+    async fn destroy_inner(&self, mut session: Session) -> Result {
         let deletion = session.begin_delete().await?;
         let slot = &self.inner.shards[shard_index(deletion.id())];
         let removed = {
@@ -347,8 +367,7 @@ impl SessionStore for MemoryStore {
         Ok(())
     }
 
-    async fn clear_store(&self) -> Result {
-        tracing::debug!("clearing memory store");
+    async fn clear_inner(&self) -> Result {
         let removed = {
             let mut guards = Vec::with_capacity(SHARD_COUNT);
             for slot in &self.inner.shards {

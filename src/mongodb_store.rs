@@ -7,6 +7,7 @@ use mongodb::options::{IndexOptions, ReadPreference};
 use mongodb::{Client, Collection, IndexModel};
 use serde::{Deserialize, Serialize};
 
+use crate::session_store::record_result;
 use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_COLLECTION: &str = "saysion_sessions";
@@ -160,8 +161,29 @@ impl SessionStore for MongoDbStore {
     }
 
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+        record_result("mongodb", "load", self.load_inner(cookie_value).await)
+    }
+
+    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+        record_result("mongodb", "store", self.store_inner(session).await)
+    }
+
+    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+        record_result("mongodb", "touch", self.touch_inner(session).await)
+    }
+
+    async fn destroy_session(&self, session: Session) -> Result {
+        record_result("mongodb", "destroy", self.destroy_inner(session).await)
+    }
+
+    async fn clear_store(&self) -> Result {
+        record_result("mongodb", "clear", self.clear_inner().await)
+    }
+}
+
+impl MongoDbStore {
+    async fn load_inner(&self, cookie_value: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie_value)?;
-        tracing::debug!("loading session by id `{}`", id);
         let filter = lookup_filter(&id, &jiff::Timestamp::now());
         let found = self
             .coll()
@@ -174,12 +196,11 @@ impl SessionStore for MongoDbStore {
         }
     }
 
-    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+    async fn store_inner(&self, session: Session) -> Result<Option<String>> {
         let (captured, origin, mut write) = session
             .begin_store_write(true, |source| Ok(source.serialize_json()?))
             .await?;
         let id = captured.id;
-        tracing::debug!("storing session by id `{}`", id);
         let expires_at = captured.expiry.as_ref().map(expiry_datetime);
         let doc_value = SessionDoc {
             id: id.clone(),
@@ -235,12 +256,11 @@ impl SessionStore for MongoDbStore {
         Ok(session.into_cookie_value())
     }
 
-    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+    async fn touch_inner(&self, session: Session) -> Result<Option<String>> {
         let Some(touch) = session.prepare_touch()? else {
-            return self.store_session(session).await;
+            return self.store_inner(session).await;
         };
         let id = touch.id;
-        tracing::debug!("touching session by id `{}`", id);
         let origin = touch.origin;
         let expires_at = touch.expiry.as_ref().map(expiry_datetime);
         let touched = mongodb::bson::to_bson(&TouchedExpiry {
@@ -267,8 +287,7 @@ impl SessionStore for MongoDbStore {
         Ok(session.into_cookie_value())
     }
 
-    async fn destroy_session(&self, mut session: Session) -> Result {
-        tracing::debug!("destroying session by id `{}`", session.id());
+    async fn destroy_inner(&self, mut session: Session) -> Result {
         let deletion = session.begin_delete().await?;
         self.coll()
             .delete_one(doc! { "_id": deletion.id() })
@@ -276,8 +295,7 @@ impl SessionStore for MongoDbStore {
         Ok(())
     }
 
-    async fn clear_store(&self) -> Result {
-        tracing::debug!("clearing mongodb store");
+    async fn clear_inner(&self) -> Result {
         self.coll().delete_many(doc! {}).await?;
         Ok(())
     }

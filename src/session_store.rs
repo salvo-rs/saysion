@@ -4,6 +4,23 @@ use std::sync::Arc;
 
 use crate::{Result, Session};
 
+/// Emit only fixed operation labels and a boolean. Both successful values and
+/// backend errors can contain credentials or application data. The caller's
+/// tracing span supplies request correlation without a stable session label.
+pub(crate) fn record_result<T>(
+    backend: &'static str,
+    operation: &'static str,
+    result: Result<T>,
+) -> Result<T> {
+    tracing::debug!(
+        backend,
+        operation,
+        success = result.is_ok(),
+        "session store operation"
+    );
+    result
+}
+
 /// A persisted session was removed, replaced, or concurrently rotated.
 ///
 /// Discard the stale session rather than retrying it as a newly created one.

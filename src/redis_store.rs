@@ -5,6 +5,7 @@
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{AsyncCommands, Client};
 
+use crate::session_store::record_result;
 use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_PREFIX: &str = "saysion/";
@@ -571,8 +572,36 @@ impl SessionStore for RedisStore {
     }
 
     async fn load_session(&self, cookie_value: String) -> Result<Option<Session>> {
+        record_result("redis", "load", self.load_inner(cookie_value).await)
+    }
+
+    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+        record_result("redis", "store", self.store_inner(session).await)
+    }
+
+    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+        record_result("redis", "touch", self.touch_inner(session).await)
+    }
+
+    async fn destroy_session(&self, session: Session) -> Result {
+        record_result("redis", "destroy", self.destroy_inner(session).await)
+    }
+
+    /// Clear this prefix using incremental scans and bounded `UNLINK` batches.
+    ///
+    /// Requires Redis 4 or later. This operation is not atomic: writes made
+    /// during the scan may survive or be removed. Quiesce writers if a complete
+    /// clear is required. An empty prefix intentionally matches the whole DB.
+    /// Scanning visits the database keyspace even with a nonempty prefix.
+    /// Consider a dedicated database or instance when unrelated keys dominate.
+    async fn clear_store(&self) -> Result {
+        record_result("redis", "clear", self.clear_inner().await)
+    }
+}
+
+impl RedisStore {
+    async fn load_inner(&self, cookie_value: String) -> Result<Option<Session>> {
         let id = Session::id_from_cookie_value(&cookie_value)?;
-        tracing::debug!("loading session by id `{}`", id);
         let mut conn = self.conn.clone();
         let value: Option<String> = conn.get(self.key(&id)).await?;
         match value {
@@ -581,12 +610,11 @@ impl SessionStore for RedisStore {
         }
     }
 
-    async fn store_session(&self, session: Session) -> Result<Option<String>> {
+    async fn store_inner(&self, session: Session) -> Result<Option<String>> {
         let (captured, origin, mut write) = session
             .begin_store_write(true, |source| Ok(source.serialize_json()?))
             .await?;
         let id = captured.id.clone();
-        tracing::debug!("storing session by id `{}`", id);
         let mut conn = self.conn.clone();
         let principal_prefix = self.principal_prefix();
         if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != id) {
@@ -726,12 +754,11 @@ impl SessionStore for RedisStore {
         Ok(session.into_cookie_value())
     }
 
-    async fn touch_session(&self, session: Session) -> Result<Option<String>> {
+    async fn touch_inner(&self, session: Session) -> Result<Option<String>> {
         let Some(touch) = session.prepare_touch()? else {
-            return self.store_session(session).await;
+            return self.store_inner(session).await;
         };
         let id = touch.id.clone();
-        tracing::debug!("touching session by id `{}`", id);
         let principal_prefix = self.principal_prefix();
         let origin = touch.origin.clone();
         let ttl = match touch.expiry {
@@ -785,8 +812,7 @@ impl SessionStore for RedisStore {
         Ok(session.into_cookie_value())
     }
 
-    async fn destroy_session(&self, mut session: Session) -> Result {
-        tracing::debug!("destroying session by id `{}`", session.id());
+    async fn destroy_inner(&self, mut session: Session) -> Result {
         let deletion = session.begin_delete().await?;
         let mut conn = self.conn.clone();
         let _ = eval_destroy(
@@ -799,15 +825,7 @@ impl SessionStore for RedisStore {
         Ok(())
     }
 
-    /// Clear this prefix using incremental scans and bounded `UNLINK` batches.
-    ///
-    /// Requires Redis 4 or later. This operation is not atomic: writes made
-    /// during the scan may survive or be removed. Quiesce writers if a complete
-    /// clear is required. An empty prefix intentionally matches the whole DB.
-    /// Scanning visits the database keyspace even with a nonempty prefix.
-    /// Consider a dedicated database or instance when unrelated keys dominate.
-    async fn clear_store(&self) -> Result {
-        tracing::debug!("clearing redis store with prefix `{}`", self.prefix);
+    async fn clear_inner(&self) -> Result {
         let mut conn = self.conn.clone();
         let pattern = prefix_pattern(&self.prefix);
         let mut cursor = 0;
