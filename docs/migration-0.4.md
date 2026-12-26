@@ -84,9 +84,9 @@ retry the old object as a fresh insertion. A confirmed save allows conditional
 updates. Session arguments are consumed; clones do not carry outgoing cookies.
 
 Persist a regenerated session and send the returned cookie. Its old cookie
-cannot load the replacement. SQL rotation uses a transaction. MongoDB standalone
-revokes the source before inserting a replacement; insertion failure requires
-recovery through authentication. Revoking all account sessions or every
+cannot load the replacement. SQL rotation uses a transaction. The current
+MongoDB store inserts the replacement before deleting the source. A failed
+rotation can leave the old cookie valid. Revoking all account sessions or every
 descendant of a rotation still needs application-level generations. See the
 [lifecycle contract](session-lifecycle.md).
 

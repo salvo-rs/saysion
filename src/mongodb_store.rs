@@ -196,16 +196,20 @@ impl SessionStore for MongoDbStore {
             // exists; if the source was already revoked or rotated, clean up
             // the replacement and report a conflict.
             self.coll().insert_one(&doc_value).await?;
-            match self.coll().delete_one(doc! { "_id": old_id }).await {
-                Ok(result) if result.deleted_count == 1 => {}
-                Ok(_) => {
-                    let _ = self.coll().delete_one(doc! { "_id": &id }).await;
-                    return Err(crate::SessionConflict.into());
+            let failure = match self.coll().delete_one(doc! { "_id": old_id }).await {
+                Ok(result) if result.deleted_count == 1 => None,
+                Ok(_) => Some(crate::SessionConflict.into()),
+                Err(error) => Some(error.into()),
+            };
+            if let Some(error) = failure {
+                if self.coll().delete_one(doc! { "_id": &id }).await.is_err() {
+                    // Preserve the original error without logging either
+                    // document ID or the driver's potentially sensitive error.
+                    tracing::warn!(
+                        "MongoDB session rotation could not confirm replacement cleanup"
+                    );
                 }
-                Err(error) => {
-                    let _ = self.coll().delete_one(doc! { "_id": &id }).await;
-                    return Err(error.into());
-                }
+                return Err(error);
             }
         } else {
             if origin.is_some() {

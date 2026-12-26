@@ -191,6 +191,10 @@ preference to avoid reloading a revoked session from a lagging secondary. Other
 client options remain in effect; read and write concerns still govern visibility
 and failover durability, so choose them for your logout and failover requirements.
 
+Rotation inserts the replacement before deleting the original. If rotation
+fails, the original cookie may still be valid. See the
+[session lifecycle guide](../session-lifecycle.md) for recovery steps.
+
 ## SQLx (PostgreSQL / SQLite / MySQL)
 
 Pick the feature(s) for the database(s) you actually use:

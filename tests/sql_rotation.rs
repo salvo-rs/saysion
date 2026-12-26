@@ -112,6 +112,46 @@ async fn saving_a_rotated_clone_advances_the_shared_persistence_origin() -> says
 }
 
 #[tokio::test]
+async fn a_rejected_duplicate_rotation_still_allows_logout() -> saysion::Result {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let (store, pool) = fresh_store().await?;
+    let old_cookie = store.store_session(Session::new()).await?.unwrap();
+    let mut session = store.load_session(old_cookie.clone()).await?.unwrap();
+    session.regenerate();
+    let logout = session.clone();
+    let duplicate = session.clone();
+
+    // Both saves capture the same origin. The first waits for the only
+    // connection while the second waits for the lifecycle lock.
+    let blocker = pool.acquire().await?;
+    let mut first = Box::pin(store.store_session(session));
+    let mut second = Box::pin(store.store_session(duplicate));
+    assert!(
+        poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    assert!(
+        poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    drop(blocker);
+
+    let new_cookie = first.await?.unwrap();
+    let error = second.await.unwrap_err();
+    assert!(error.downcast_ref::<SessionConflict>().is_some());
+    assert!(store.load_session(new_cookie.clone()).await?.is_some());
+    store.destroy_session(logout).await?;
+    assert!(store.load_session(old_cookie).await?.is_none());
+    assert!(store.load_session(new_cookie).await?.is_none());
+    assert_eq!(store.count().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn rotation_of_a_missing_origin_returns_a_conflict() -> saysion::Result {
     let (store, _) = fresh_store().await?;
     let old_cookie = store.store_session(Session::new()).await?.unwrap();

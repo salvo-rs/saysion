@@ -92,6 +92,46 @@ async fn mongodb_roundtrip() {
 
 #[tokio::test]
 #[ignore]
+async fn mongodb_rejected_rotation_insert_preserves_the_source() {
+    use mongodb::bson::{Document, doc};
+
+    let store = fresh_store().await;
+    let cookie = store.store_session(Session::new()).await.unwrap().unwrap();
+    let mut rotating = store.load_session(cookie.clone()).await.unwrap().unwrap();
+    rotating.regenerate();
+
+    // A pre-existing target deterministically rejects the insert. Neither
+    // the source nor the unrelated document may be deleted in this case.
+    let collection = store
+        .client
+        .database("saysion_test")
+        .collection::<Document>(&store.collection);
+    let target = doc! { "_id": rotating.id(), "unrelated": true };
+    collection.insert_one(&target).await.unwrap();
+    assert!(store.store_session(rotating).await.is_err());
+    assert!(store.load_session(cookie).await.unwrap().is_some());
+    assert!(collection.find_one(target).await.unwrap().is_some());
+    store.finish().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn mongodb_rotation_removes_the_replacement_if_the_source_was_revoked() {
+    let store = fresh_store().await;
+    let cookie = store.store_session(Session::new()).await.unwrap().unwrap();
+    let mut rotating = store.load_session(cookie.clone()).await.unwrap().unwrap();
+    let logout = store.load_session(cookie).await.unwrap().unwrap();
+    rotating.regenerate();
+    store.destroy_session(logout).await.unwrap();
+
+    let error = store.store_session(rotating).await.unwrap_err();
+    assert!(error.downcast_ref::<saysion::SessionConflict>().is_some());
+    assert_eq!(store.count().await.unwrap(), 0);
+    store.finish().await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn mongodb_expiry() {
     let store = fresh_store().await;
 

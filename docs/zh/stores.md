@@ -155,6 +155,9 @@ MongoDB 会自动清理过期会话。
 已撤销的会话。其他客户端设置继续生效；read concern 和 write concern 仍决定
 可见性和故障切换持久性，应按注销和故障切换要求选择。
 
+轮换会话 ID 时，存储会先插入新记录，再删除原记录。轮换失败后，旧 Cookie
+可能仍然有效。恢复步骤见[会话生命周期指南](../session-lifecycle.md)。
+
 ## SQLx (PostgreSQL / SQLite / MySQL)
 
 按需启用对应数据库的 feature(可以同时启用多个):
