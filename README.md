@@ -59,6 +59,14 @@ implement both deletion operations before reporting `SERVER_SIDE`.
 Use `Arc<dyn DynSessionStore>` to pass a dynamic store to a generic
 `SessionStore` API. Convert an existing box with `Arc::from(boxed)`.
 
+### Store diagnostics
+
+The memory, Redis and MongoDB stores emit debug events for completed session
+operations with `backend`, `operation` and `success` fields. A successful load
+may return no session. Use an application tracing span with a request ID for
+correlation. Avoid putting cookies, session IDs, principals or session data in
+span fields. Database drivers may have their own logging settings.
+
 ## Safety
 This crate uses ``#![deny(unsafe_code)]`` to ensure everything is implemented in
 100% Safe Rust.
