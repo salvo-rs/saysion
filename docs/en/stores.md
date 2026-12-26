@@ -118,6 +118,13 @@ Sessions with an expiry are stored using `SET ... PX <milliseconds>`, rounding
 positive fractional milliseconds upward. Redis evicts them automatically;
 loading also validates the precise expiry recorded in the session.
 
+Principal index entries expire at the first millisecond strictly after the
+session deadline. `destroy_principal()` snapshots the eligible session IDs once,
+then checks membership and deletes up to 256 sessions per atomic batch. Sessions
+created after the snapshot and sessions moved to another principal before their
+batch survive. Snapshot memory scales with the number of IDs for that principal.
+Cancellation or a backend error can leave some batches unfinished.
+
 `ConnectionManagerConfig` configures connection, response timeout, and retry
 deadlines (pass `Some(duration)` to customize or `None` to disable a timeout),
 or pass an existing configured manager with `RedisStore::from_connection_manager`.
