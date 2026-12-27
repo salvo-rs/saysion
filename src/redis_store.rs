@@ -10,7 +10,30 @@ use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_PREFIX: &str = "saysion/";
 const SCAN_BATCH_SIZE: usize = 256;
-const ROTATE_LUA: &str = "\
+// Removing the last permanent member must restore expiry for the remaining
+// timed sessions. Redis drops an empty sorted set automatically. The sentinel
+// below is PERMANENT_PRINCIPAL_SCORE, the largest exact integer score we use.
+macro_rules! with_principal_removal {
+    ($body:literal) => {
+        concat!(
+            "\
+local function remove_members(key, ...)
+    local removed = redis.call('ZREM', key, ...)
+    if removed > 0 and redis.call('PTTL', key) == -1 then
+        local top = redis.call('ZRANGE', key, -1, -1, 'WITHSCORES')
+        if #top == 2 and tonumber(top[2]) < 9007199254740991 then
+            redis.call('PEXPIREAT', key, top[2])
+        end
+    end
+end
+",
+            $body
+        )
+    };
+}
+
+const ROTATE_LUA: &str = with_principal_removal!(
+    "\
 local old_raw = redis.call('GET', KEYS[1])
 if not old_raw or redis.call('EXISTS', KEYS[2]) == 1 then
     return 0
@@ -24,7 +47,7 @@ end
 redis.call('DEL', KEYS[1])
 local ok, parsed = pcall(cjson.decode, old_raw)
 if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
-    redis.call('ZREM', ARGV[8] .. parsed.principal, ARGV[3])
+    remove_members(ARGV[8] .. parsed.principal, ARGV[3])
 end
 if ttl >= 0 and KEYS[3] ~= '' and ARGV[4] ~= '' then
     local score = tonumber(ARGV[5])
@@ -42,9 +65,11 @@ if ttl >= 0 and KEYS[3] ~= '' and ARGV[4] ~= '' then
         end
     end
 end
-return 1";
-const ROTATE_SHA1: &str = "f77d0d754ccfb9a6897fc39dfa5781e168661c92";
-const TOUCH_LUA: &str = "\
+return 1"
+);
+const ROTATE_SHA1: &str = "49b783b2c83fea1050eac1407ac8a6e4b332723f";
+const TOUCH_LUA: &str = with_principal_removal!(
+    "\
 local raw = redis.call('GET', KEYS[1])
 if not raw then
     return 0
@@ -61,7 +86,7 @@ local ttl = tonumber(ARGV[3])
 if ttl < 0 then
     redis.call('DEL', KEYS[1])
     if pkey ~= '' and ARGV[4] ~= '' then
-        redis.call('ZREM', pkey, ARGV[4])
+        remove_members(pkey, ARGV[4])
     end
     return 1
 end
@@ -95,8 +120,9 @@ if pkey ~= '' and ARGV[4] ~= '' then
         end
     end
 end
-return 1";
-const TOUCH_SHA1: &str = "b0cd20b4431ca177c066009cb50c84f80cc0b351";
+return 1"
+);
+const TOUCH_SHA1: &str = "0f97f58ff744d7aca4df9c9d53f2dabac7491e67";
 
 fn is_no_script_error(error: &redis::RedisError) -> bool {
     error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
@@ -208,7 +234,8 @@ const PERMANENT_PRINCIPAL_SCORE: i64 = 9_007_199_254_740_991;
 // Atomically store/update/delete a non-rotating session key while deriving any
 // previous principal binding directly from the stored Redis record so stale
 // concurrent snapshots never leave orphaned ZSET entries.
-const STORE_LUA: &str = "\
+const STORE_LUA: &str = with_principal_removal!(
+    "\
 local ttl = tonumber(ARGV[2])
 local old_raw = nil
 if ARGV[3] == 'XX' then
@@ -230,7 +257,7 @@ if ttl < 0 then
     if ARGV[3] == 'XX' then
         redis.call('DEL', KEYS[1])
         if old_pkey ~= '' and ARGV[4] ~= '' then
-            redis.call('ZREM', old_pkey, ARGV[4])
+            remove_members(old_pkey, ARGV[4])
         end
     end
     return 1
@@ -241,7 +268,7 @@ else
     redis.call('SET', KEYS[1], ARGV[1])
 end
 if old_pkey ~= '' and old_pkey ~= KEYS[2] and ARGV[4] ~= '' then
-    redis.call('ZREM', old_pkey, ARGV[4])
+    remove_members(old_pkey, ARGV[4])
 end
 if KEYS[2] ~= '' and ARGV[4] ~= '' then
     local score = tonumber(ARGV[5])
@@ -259,12 +286,14 @@ if KEYS[2] ~= '' and ARGV[4] ~= '' then
         end
     end
 end
-return 1";
-const STORE_SHA1: &str = "cc1c625727af8a73b3e3fd4863ce27624ff291f0";
+return 1"
+);
+const STORE_SHA1: &str = "2e43706d8cc2dbba3764dd3f7a1694b59a369022";
 
 // Atomically delete a session key and remove its ID from whatever principal
 // ZSET is recorded inside the stored session JSON.
-const DESTROY_LUA: &str = "\
+const DESTROY_LUA: &str = with_principal_removal!(
+    "\
 local raw = redis.call('GET', KEYS[1])
 if not raw then
     return 0
@@ -272,10 +301,11 @@ end
 redis.call('DEL', KEYS[1])
 local ok, parsed = pcall(cjson.decode, raw)
 if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
-    redis.call('ZREM', ARGV[2] .. parsed.principal, ARGV[1])
+    remove_members(ARGV[2] .. parsed.principal, ARGV[1])
 end
-return 1";
-const DESTROY_SHA1: &str = "d6ed88e677285b37e3082dfa2f6046b605f745e4";
+return 1"
+);
+const DESTROY_SHA1: &str = "a51e1d7611d1a742688c00fded0186880e0b2c9c";
 
 // Capture the eligible IDs once. Reading the live ZSET again after each
 // batch could revoke newly created sessions and chase additions forever.
@@ -285,7 +315,8 @@ return redis.call('ZRANGE', KEYS[1], 0, -1)";
 
 // The session may have changed principal since the snapshot. Recheck
 // membership and unlink in one operation, just like the binding updates.
-const PRINCIPAL_DESTROY_LUA: &str = "
+const PRINCIPAL_DESTROY_LUA: &str = with_principal_removal!(
+    "
 local keys = {}
 local members = {}
 for i = 2, #ARGV do
@@ -298,8 +329,9 @@ if #keys == 0 then
     return 0
 end
 local removed = redis.call('UNLINK', unpack(keys))
-redis.call('ZREM', KEYS[1], unpack(members))
-return removed";
+remove_members(KEYS[1], unpack(members))
+return removed"
+);
 
 fn now_unix_millis() -> i64 {
     let nanos = jiff::Timestamp::now().as_nanosecond();
@@ -450,6 +482,10 @@ fn ttl_millis(ttl: std::time::Duration) -> Result<u64> {
 /// Internally uses [`redis::aio::ConnectionManager`] which provides
 /// multiplexed connection reuse and automatic reconnection. Clones share the
 /// same underlying connection; this is not a pool of independent connections.
+///
+/// Use a single Redis server with a dedicated prefix. Principal updates derive
+/// index keys from the stored binding inside Lua. Redis Cluster and proxies
+/// requiring all script keys up front are unsupported.
 #[derive(Clone)]
 pub struct RedisStore {
     conn: ConnectionManager,
@@ -921,6 +957,62 @@ mod tests {
         }
         assert_eq!(store.destroy_principal("alice").await?, 1);
         assert_eq!(store.count().await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn redis_script_digests_match_embedded_lua() -> Result {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let mut conn = RedisStore::from_url(&url).await?.conn;
+        for (script, expected) in [
+            (ROTATE_LUA, ROTATE_SHA1),
+            (TOUCH_LUA, TOUCH_SHA1),
+            (STORE_LUA, STORE_SHA1),
+            (DESTROY_LUA, DESTROY_SHA1),
+        ] {
+            let actual: String = redis::cmd("SCRIPT")
+                .arg("LOAD")
+                .arg(script)
+                .query_async(&mut conn)
+                .await?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn removing_last_permanent_session_restores_principal_expiry() -> Result {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let store = RedisStore::from_url(&url)
+            .await?
+            .with_prefix(format!("saysion-persist/{:016x}/", rand::random::<u64>()));
+        let mut conn = store.conn.clone();
+        let key = store.principal_key("alice");
+        let mut timed = Session::new();
+        timed.set_principal("alice");
+        timed.expire_in(Duration::from_secs(60));
+        store.store_session(timed).await?;
+        for clear in [false, true] {
+            let mut permanent = Session::new();
+            permanent.set_principal("alice");
+            let cookie = store.store_session(permanent).await?.unwrap();
+            let ttl: i64 = conn.pttl(&key).await?;
+            assert_eq!(ttl, -1);
+            let mut loaded = store.load_session(cookie.clone()).await?.unwrap();
+            if clear {
+                loaded.clear_principal();
+                store.store_session(loaded).await?;
+                let unbound = store.load_session(cookie).await?.unwrap();
+                store.destroy_session(unbound).await?;
+            } else {
+                store.destroy_session(loaded).await?;
+            }
+            let ttl: i64 = conn.pttl(&key).await?;
+            assert!((1..=60_001).contains(&ttl));
+        }
+        assert_eq!(store.destroy_principal("alice").await?, 1);
         Ok(())
     }
 

@@ -30,7 +30,7 @@ where
 }
 
 /// Backend-independent persistence guarantees exercised against every database.
-pub async fn assert_contract(store: &(impl SessionStore + Sync)) {
+pub async fn assert_contract(store: &impl saysion::PrincipalSessionStore) {
     assert!(store.load_session("invalid!cookie".into()).await.is_err());
     let missing = Session::new().into_cookie_value().unwrap();
     assert!(store.load_session(missing).await.unwrap().is_none());
@@ -56,5 +56,17 @@ pub async fn assert_contract(store: &(impl SessionStore + Sync)) {
     assert_eq!(loaded.get::<u32>("contract_value"), Some(2));
     assert!(!loaded.data_changed());
     store.destroy_session(loaded).await.unwrap();
+    assert!(store.load_session(cookie).await.unwrap().is_none());
+
+    let mut bound = Session::new();
+    bound.set_principal("contract-owner");
+    let cookie = store.store_session(bound).await.unwrap().unwrap();
+    let mut loaded = store.load_session(cookie.clone()).await.unwrap().unwrap();
+    loaded.expire_in(std::time::Duration::from_secs(300));
+    store.touch_session(loaded).await.unwrap();
+    let renewed = store.load_session(cookie.clone()).await.unwrap().unwrap();
+    assert!(renewed.expiry().is_some());
+    assert_eq!(renewed.principal().as_deref(), Some("contract-owner"));
+    assert_eq!(store.destroy_principal("contract-owner").await.unwrap(), 1);
     assert!(store.load_session(cookie).await.unwrap().is_none());
 }
