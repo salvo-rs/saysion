@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.0 — 2026-12-27
+
+### Breaking changes
+
+- `Session::prepare_delete()` now returns `saysion::Result<String>` to reject
+  invalid deletion attempts. See the [migration guide](docs/migration-0.8.md). (#90)
+
+### Fixes
+
+- Allow logout after a rejected rotation, preserve concurrent updates on touch
+  and scope Redis principal revocation to a snapshot. (#87, #88)
+- Keep session identifiers and payloads out of store traces. (#89)
+- Check record expiry and size during store updates and preserve Redis
+  principal expiration deadlines. (#90)
+
 ## 0.7.0 — 2026-12-18
 
 ### Breaking changes

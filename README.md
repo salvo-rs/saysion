@@ -28,19 +28,19 @@
 
 ## Installation
 
-Saysion **0.7.0** requires **Rust 1.95 or newer**. Version 0.2.0 does not contain
+Saysion **0.8.0** requires **Rust 1.95 or newer**. Version 0.2.0 does not contain
 `SignedCookieStore`, `SessionConflict`, or the new persistence guarantees.
 
 Middleware and application code must use compatible saysion dependencies.
-Upgrade both to 0.7 together; see the [migration guide](docs/migration-0.7.md).
+Upgrade both to 0.8 together; see the [migration guide](docs/migration-0.8.md).
 
 ```toml
 [dependencies]
-saysion = { version = "0.7" }
+saysion = { version = "0.8" }
 ```
 
 Add the backend feature you need, such as `features = ["redis"]`.
-See the [0.7 migration guide](docs/migration-0.7.md) and [changelog](CHANGELOG.md).
+See the [0.8 migration guide](docs/migration-0.8.md) and [changelog](CHANGELOG.md).
 
 ## Session stores
 
