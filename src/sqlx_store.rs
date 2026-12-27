@@ -415,6 +415,7 @@ macro_rules! impl_sqlx_session_store {
             .bind(&$new_prefix)
             .bind(&$expiry_json)
             .bind(&$id)
+            .bind(now_unix())
             .execute(&$self.pool)
             .await?
     };
@@ -436,6 +437,13 @@ macro_rules! impl_sqlx_session_store {
             .bind(&$expected_prefix)
             .bind(&$expiry_json)
             .bind(&$id)
+            .bind(now_unix())
+            .bind(&$expected_prefix)
+            .bind(&$expected_prefix)
+            .bind(&$expected_prefix)
+            .bind(&$new_prefix)
+            .bind(&$expected_prefix)
+            .bind(&$expiry_json)
             .execute(&$self.pool)
             .await?
     };
@@ -464,7 +472,7 @@ mod pg {
              WHEN starts_with(session, $2) AND strpos(substr(session, char_length($2) + 1), ',\"data\":') > 0 \
              THEN $3 || substr(session, char_length($2) + strpos(substr(session, char_length($2) + 1), ',\"data\":')) \
              ELSE jsonb_set(session::jsonb, '{{expiry}}', $4::jsonb, true)::text \
-             END WHERE id = $5"
+             END WHERE id = $5 AND (expires IS NULL OR expires >= $6)"
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = $1");
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = $1");
@@ -473,7 +481,7 @@ mod pg {
         let cleanup = format!(
             "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < $1 \
              AND id IN (SELECT id FROM {table} WHERE expires IS NOT NULL AND expires < $1 \
-             ORDER BY expires, id LIMIT $2)"
+             ORDER BY expires, id LIMIT $2 FOR UPDATE SKIP LOCKED)"
         );
         Arc::new(PrebuiltSql {
             table,
@@ -530,14 +538,33 @@ mod pg {
             sqlx::query(AssertSqlSafe(add_principal))
                 .execute(&mut *transaction)
                 .await?;
-            let principal_idx = format!(
-                "CREATE INDEX IF NOT EXISTS {} ON {} (principal) WHERE principal IS NOT NULL",
-                principal_index_name(table),
-                table
-            );
-            sqlx::query(AssertSqlSafe(principal_idx))
-                .execute(&mut *transaction)
-                .await?;
+            // Look up the relation before deriving an index name from the
+            // caller's spelling. Quoted and schema-qualified aliases can refer
+            // to the very same table.
+            let (has_principal,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM pg_index AS i \
+                 JOIN pg_class AS c ON c.oid = i.indexrelid \
+                 JOIN pg_am AS a ON a.oid = c.relam \
+                 JOIN pg_attribute AS p ON p.attrelid = i.indrelid AND p.attnum = i.indkey[0] \
+                 JOIN pg_opclass AS ops ON ops.oid = i.indclass[0] \
+                 WHERE i.indrelid = to_regclass($1) AND i.indisvalid AND i.indisready \
+                 AND a.amname = 'btree' AND i.indnkeyatts = 1 AND p.attname = 'principal' \
+                 AND i.indcollation[0] = p.attcollation AND ops.opcdefault \
+                 AND (i.indpred IS NULL OR pg_get_expr(i.indpred, i.indrelid) = '(principal IS NOT NULL)'))",
+            )
+            .bind(table)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !has_principal {
+                let principal_idx = format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {} (principal) WHERE principal IS NOT NULL",
+                    principal_index_name(table),
+                    table
+                );
+                sqlx::query(AssertSqlSafe(principal_idx))
+                    .execute(&mut *transaction)
+                    .await?;
+            }
             // A B-tree can supply the cleanup order in either scan direction.
             // Its key options are 0 for ASC NULLS LAST and 3 for DESC NULLS FIRST.
             let (indexed,): (bool,) = sqlx::query_as(
@@ -883,7 +910,7 @@ mod sqlite {
              WHEN substr(session, 1, length(?2)) = ?2 AND instr(substr(session, length(?2) + 1), ',\"data\":') > 0 \
              THEN ?3 || substr(session, length(?2) + instr(substr(session, length(?2) + 1), ',\"data\":')) \
              ELSE json_set(session, '$.expiry', json(?4)) \
-             END WHERE id = ?5"
+             END WHERE id = ?5 AND (expires IS NULL OR expires >= ?6)"
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");
@@ -1049,7 +1076,10 @@ mod mysql {
         }
     }
 
-    async fn has_expiry_index(connection: &mut sqlx::MySqlConnection, table: &str) -> Result<bool> {
+    async fn existing_indexes(
+        connection: &mut sqlx::MySqlConnection,
+        table: &str,
+    ) -> Result<(bool, bool)> {
         let rows = sqlx::query(AssertSqlSafe(format!("SHOW INDEX FROM {table}")))
             .fetch_all(connection)
             .await?;
@@ -1073,23 +1103,24 @@ mod mysql {
                 .or_default()
                 .push((sequence, column, usable));
         }
+        let mut has_principal = false;
+        let mut has_expiry = false;
         for columns in indexes.values_mut() {
             columns.sort_by_key(|(sequence, ..)| *sequence);
-            if columns.len() == 2
-                && columns
-                    .iter()
-                    .zip([b"expires".as_slice(), b"id"])
-                    .enumerate()
-                    .all(|(position, ((sequence, name, usable), expected))| {
-                        *sequence == position as u64 + 1
-                            && *usable
-                            && name.is_some_and(|name| name.eq_ignore_ascii_case(expected))
-                    })
-            {
-                return Ok(true);
-            }
+            let matches = |expected: &[&[u8]]| {
+                columns.len() == expected.len()
+                    && columns.iter().zip(expected).enumerate().all(
+                        |(position, ((sequence, name, usable), expected))| {
+                            *sequence == position as u64 + 1
+                                && *usable
+                                && name.is_some_and(|name| name.eq_ignore_ascii_case(expected))
+                        },
+                    )
+            };
+            has_principal |= matches(&[b"principal"]);
+            has_expiry |= matches(&[b"expires", b"id"]);
         }
-        Ok(false)
+        Ok((has_principal, has_expiry))
     }
 
     // MySQL TEXT is byte-limited. Reject before dispatch even when the server's
@@ -1171,12 +1202,17 @@ mod mysql {
             format!("INSERT INTO {table} (id, expires, session, principal) VALUES (?, ?, ?, ?)");
         let update =
             format!("UPDATE {table} SET expires = ?, session = ?, principal = ? WHERE id = ?");
-        let touch = format!(
-            "UPDATE {table} SET expires = ?, session = CASE \
+        // Check the actual post-touch JSON in the same statement, including
+        // legacy layouts, before a permissive SQL mode can truncate TEXT.
+        let updated_json = "CASE \
              WHEN LEFT(session, CHAR_LENGTH(?)) = ? AND LOCATE(',\"data\":', session, CHAR_LENGTH(?) + 1) > 0 \
              THEN CONCAT(?, SUBSTRING(session, LOCATE(',\"data\":', session, CHAR_LENGTH(?) + 1))) \
              ELSE JSON_SET(session, '$.expiry', CAST(? AS JSON)) \
-             END WHERE id = ?"
+             END";
+        let touch = format!(
+            "UPDATE {table} SET expires = ?, session = {updated_json} \
+             WHERE id = ? AND (expires IS NULL OR expires >= ?) \
+             AND OCTET_LENGTH({updated_json}) <= {MAX_SESSION_JSON_BYTES}"
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");
@@ -1293,24 +1329,29 @@ mod mysql {
                 .execute(guard.conn_mut())
                 .await?;
             }
-            let principal_idx_sql = format!(
-                "CREATE INDEX {} ON {} (principal)",
-                principal_index_name(table),
-                table
-            );
-            if let Err(error) = sqlx::query(AssertSqlSafe(principal_idx_sql))
-                .execute(guard.conn_mut())
-                .await
-            {
-                let duplicate = error
-                    .as_database_error()
-                    .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-                    .is_some_and(|error| error.number() == 1061);
-                if !duplicate {
-                    return Err(error.into());
+            let (has_principal, has_expiry) = existing_indexes(guard.conn_mut(), table).await?;
+            if !has_principal {
+                let principal_idx_sql = format!(
+                    "CREATE INDEX {} ON {} (principal)",
+                    principal_index_name(table),
+                    table
+                );
+                if let Err(error) = sqlx::query(AssertSqlSafe(principal_idx_sql))
+                    .execute(guard.conn_mut())
+                    .await
+                {
+                    let duplicate = error
+                        .as_database_error()
+                        .and_then(|error| {
+                            error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                        })
+                        .is_some_and(|error| error.number() == 1061);
+                    if !duplicate {
+                        return Err(error.into());
+                    }
                 }
             }
-            if !has_expiry_index(guard.conn_mut(), table).await? {
+            if !has_expiry {
                 let sql = format!(
                     "CREATE INDEX {} ON {} (expires, id)",
                     expiry_index_name(table),

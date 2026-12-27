@@ -42,3 +42,16 @@ async fn destroying_an_unsaved_rotation_revokes_its_persisted_source() -> saysio
     assert!(store.load_session(cookie).await?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn serialized_identity_does_not_authorize_deletion() -> saysion::Result {
+    let store = MemoryStore::new();
+    let cookie = store.store_session(Session::new()).await?.unwrap();
+    let loaded = store.load_session(cookie.clone()).await?.unwrap();
+    let mut unverified: Session = serde_json::from_slice(&serde_json::to_vec(&loaded)?)?;
+    assert!(unverified.prepare_delete().is_err());
+    let error = store.destroy_session(unverified).await.unwrap_err();
+    assert!(error.downcast_ref::<SessionConflict>().is_some());
+    assert!(store.load_session(cookie).await?.is_some());
+    Ok(())
+}

@@ -200,3 +200,31 @@ async fn mongodb_lookup_filters_expired_documents_before_ttl_purge() {
     assert!(store.load_session(expired_cookie).await.unwrap().is_none());
     raw_coll.drop().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires MongoDB"]
+async fn duplicate_session_id_reports_a_conflict() {
+    use mongodb::bson::{Document, doc};
+
+    let store = fresh_store().await;
+    let session = Session::new();
+    let id = session.id();
+    let collection = store
+        .client
+        .database("saysion_test")
+        .collection::<Document>(&store.collection);
+    collection
+        .insert_one(doc! { "_id": &id, "marker": true })
+        .await
+        .unwrap();
+    let error = store.store_session(session).await.unwrap_err();
+    assert!(error.downcast_ref::<saysion::SessionConflict>().is_some());
+    assert!(
+        collection
+            .find_one(doc! { "_id": id, "marker": true })
+            .await
+            .unwrap()
+            .is_some()
+    );
+    store.finish().await;
+}

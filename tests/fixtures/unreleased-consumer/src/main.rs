@@ -43,7 +43,7 @@ fn main() -> saysion::Result {
     // Type-check completion, trusted loading, and source-aware deletion too.
     let _complete: fn(SessionSave) -> Option<String> = SessionSave::complete;
     let _load: fn(Session, &str) -> saysion::Result<Option<Session>> = Session::validate_loaded;
-    let _delete: fn(&mut Session) -> String = Session::prepare_delete;
+    let _delete: fn(&mut Session) -> saysion::Result<String> = Session::prepare_delete;
     let _guarded_protocol = (typecheck_guarded_write, typecheck_guarded_delete);
     Ok(())
 }

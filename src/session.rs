@@ -26,7 +26,7 @@ thread_local! {
 /// In non-human-readable formats (such as `postcard` for client cookies), it
 /// serializes as a raw JSON string slice.
 #[derive(Debug, Clone)]
-pub(crate) struct RawJson(Box<serde_json::value::RawValue>);
+pub(crate) struct RawJson(Arc<serde_json::value::RawValue>);
 
 impl PartialEq for RawJson {
     fn eq(&self, other: &Self) -> bool {
@@ -38,7 +38,7 @@ impl Eq for RawJson {}
 
 impl RawJson {
     pub(crate) fn from_string(value: String) -> Result<Self, serde_json::Error> {
-        serde_json::value::RawValue::from_string(value).map(Self)
+        serde_json::value::RawValue::from_string(value).map(|raw| Self(raw.into()))
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -60,12 +60,12 @@ impl<'de> Deserialize<'de> for RawJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
             let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-            Ok(Self(raw))
+            Ok(Self(raw.into()))
         } else {
             let s = String::deserialize(deserializer)?;
             let raw =
                 serde_json::value::RawValue::from_string(s).map_err(serde::de::Error::custom)?;
-            Ok(Self(raw))
+            Ok(Self(raw.into()))
         }
     }
 }
@@ -764,6 +764,10 @@ impl Session {
     }
 
     pub(crate) fn persistence_origin(&self) -> crate::Result<Option<String>> {
+        self.checked_origin(false)
+    }
+
+    fn checked_origin(&self, deleting: bool) -> crate::Result<Option<String>> {
         let captured = self
             .captured_write
             .lock()
@@ -779,7 +783,9 @@ impl Session {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        if origin.is_none() && (!self.fresh || shared.creation_claimed.load(Ordering::Acquire)) {
+        if origin.is_none()
+            && (!self.fresh || (!deleting && shared.creation_claimed.load(Ordering::Acquire)))
+        {
             return Err(crate::SessionConflict.into());
         }
         if let Some(id) = origin.as_deref()
@@ -983,21 +989,14 @@ impl Session {
     /// Mark this session for destruction and return its persisted deletion ID.
     ///
     /// A pending, unsaved rotation still deletes its original persisted source.
-    /// A superseded clone targets only its own old ID, never a newer clone's
-    /// replacement. Callers must delete this ID in the backend and remove the
-    /// browser cookie. This synchronous helper only selects an ID; it does not
-    /// wait for an in-flight write. Asynchronous stores must use
-    /// [`Self::begin_delete`] symmetrically with guarded saving instead.
-    /// This method does not perform storage I/O or revoke every descendant of
-    /// an already completed rotation.
-    pub fn prepare_delete(&mut self) -> String {
-        let target = self
-            .persistence_origin()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| self.id());
+    /// Unverified records and conflicting write identities return an error.
+    /// This synchronous helper does not wait for an in-flight write.
+    /// Asynchronous stores must use [`Self::begin_delete`] instead.
+    /// Clones share a live identity, including successful rotations.
+    pub fn prepare_delete(&mut self) -> crate::Result<String> {
+        let target = self.persistence_origin()?.unwrap_or_else(|| self.id());
         self.destroy();
-        target
+        Ok(target)
     }
 
     /// Mark destruction, wait for same-lineage writes, and guard backend deletion.
@@ -1013,11 +1012,10 @@ impl Session {
     pub async fn begin_delete(&mut self) -> crate::Result<crate::SessionDeleteGuard> {
         self.destroy();
         let mut guard = self.shared().lifecycle.delete().await?;
-        guard.id = self
-            .persistence_origin()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| self.id());
+        // After the lifecycle barrier a claimed first write may already have
+        // compensated for destruction. Only a locally created session can
+        // still use its generated ID in that case.
+        guard.id = self.checked_origin(true)?.unwrap_or_else(|| self.id());
         Ok(guard)
     }
 
@@ -1260,7 +1258,11 @@ impl Session {
     /// # }
     /// ```
     pub fn insert(&mut self, key: &str, value: impl Serialize) -> Result<(), serde_json::Error> {
-        self.insert_raw(key, serde_json::to_string(&value)?)
+        self.insert_value(
+            key,
+            RawJson(serde_json::value::to_raw_value(&value)?.into()),
+        );
+        Ok(())
     }
 
     /// Inserts a pre-serialized JSON value into the session hashmap.
@@ -1282,7 +1284,11 @@ impl Session {
     /// # }
     /// ```
     pub fn insert_raw(&mut self, key: &str, value: String) -> Result<(), serde_json::Error> {
-        let raw = RawJson::from_string(value)?;
+        self.insert_value(key, RawJson::from_string(value)?);
+        Ok(())
+    }
+
+    fn insert_value(&mut self, key: &str, raw: RawJson) {
         let mut data = self
             .shared()
             .data
@@ -1292,7 +1298,6 @@ impl Session {
             Arc::make_mut(&mut data.values).insert(key.to_string(), raw);
             data.revision = data.revision.wrapping_add(1);
         }
-        Ok(())
     }
 
     /// Deserializes a value of type `T` from the session, distinguishing a

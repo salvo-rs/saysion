@@ -316,3 +316,23 @@ async fn sqlite_touch_session_renews_expiry_without_overwriting_concurrent_data(
     assert!(err.downcast_ref::<saysion::SessionConflict>().is_some());
     Ok(())
 }
+
+#[tokio::test]
+async fn touch_cannot_revive_an_expired_record() -> saysion::Result {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    let store = SqlxSqliteStore::new(pool.clone());
+    store.migrate().await?;
+    let cookie = store.store_session(Session::new()).await?.unwrap();
+    let mut session = store.load_session(cookie.clone()).await?.unwrap();
+    sqlx::query("UPDATE saysion_sessions SET expires = 0")
+        .execute(&pool)
+        .await?;
+    session.expire_in(Duration::from_secs(300));
+    let error = store.touch_session(session).await.unwrap_err();
+    assert!(error.downcast_ref::<saysion::SessionConflict>().is_some());
+    assert!(store.load_session(cookie).await?.is_none());
+    Ok(())
+}

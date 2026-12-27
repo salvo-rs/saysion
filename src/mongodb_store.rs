@@ -12,6 +12,16 @@ use crate::{PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_COLLECTION: &str = "saysion_sessions";
 
+fn insert_error(error: mongodb::error::Error) -> crate::SessionError {
+    use mongodb::error::{ErrorKind, WriteFailure};
+    match error.kind.as_ref() {
+        ErrorKind::Write(WriteFailure::WriteError(write)) if write.code == 11000 => {
+            crate::SessionConflict.into()
+        }
+        _ => error.into(),
+    }
+}
+
 fn expiry_datetime(expiry: &jiff::Timestamp) -> BsonDateTime {
     // Round up so MongoDB's TTL monitor cannot delete a still-valid session.
     let nanos = expiry.as_nanosecond();
@@ -216,7 +226,10 @@ impl MongoDbStore {
             // `destroy_principal` never observes a gap where neither document
             // exists; if the source was already revoked or rotated, clean up
             // the replacement and report a conflict.
-            self.coll().insert_one(&doc_value).await?;
+            self.coll()
+                .insert_one(&doc_value)
+                .await
+                .map_err(insert_error)?;
             let failure = match self.coll().delete_one(doc! { "_id": old_id }).await {
                 Ok(result) if result.deleted_count == 1 => None,
                 Ok(_) => Some(crate::SessionConflict.into()),
@@ -242,7 +255,10 @@ impl MongoDbStore {
                     return Err(crate::SessionConflict.into());
                 }
             } else {
-                self.coll().insert_one(&doc_value).await?;
+                self.coll()
+                    .insert_one(&doc_value)
+                    .await
+                    .map_err(insert_error)?;
             }
         }
         if let Err(error) = write.finish() {
@@ -270,7 +286,7 @@ impl MongoDbStore {
         let result = self
             .coll()
             .update_one(
-                doc! { "_id": &id },
+                lookup_filter(&id, &jiff::Timestamp::now()),
                 doc! { "$set": { "expires_at": expires_at, "touched": touched } },
             )
             .await?;
