@@ -364,7 +364,7 @@ async fn pg_failed_migration_rolls_back_and_releases_coordination() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL; exercised by the backend CI job"]
-async fn pg_equivalent_table_names_reuse_the_expiry_index() {
+async fn pg_equivalent_table_names_reuse_both_indexes() {
     let store = fresh_store().await;
     let (schema,): (String,) = sqlx::query_as("SELECT current_schema()")
         .fetch_one(&store.pool)
@@ -376,15 +376,18 @@ async fn pg_equivalent_table_names_reuse_the_expiry_index() {
         .migrate()
         .await
         .unwrap();
-    let (indexes,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM pg_index AS i JOIN pg_class AS c ON c.oid = i.indexrelid \
-         WHERE i.indrelid = to_regclass($1) AND c.relname LIKE 'saysion_expiry_%'",
-    )
-    .bind(&store.table)
-    .fetch_one(&store.pool)
-    .await
-    .unwrap();
-    assert_eq!(indexes, 1);
+    for prefix in ["saysion_expiry_%", "saysion_principal_%"] {
+        let (indexes,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM pg_index AS i JOIN pg_class AS c ON c.oid = i.indexrelid \
+             WHERE i.indrelid = to_regclass($1) AND c.relname LIKE $2",
+        )
+        .bind(&store.table)
+        .bind(prefix)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(indexes, 1, "{prefix}");
+    }
     store.finish().await;
 }
 

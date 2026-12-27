@@ -393,7 +393,7 @@ async fn mysql_migration_rejects_an_existing_nontransactional_table() {
 
 #[tokio::test]
 #[ignore = "requires MySQL; exercised by the backend CI job"]
-async fn mysql_equivalent_table_names_reuse_the_expiry_index() {
+async fn mysql_equivalent_table_names_reuse_both_indexes() {
     use sqlx::Row;
 
     let store = fresh_store().await;
@@ -411,12 +411,14 @@ async fn mysql_equivalent_table_names_reuse_the_expiry_index() {
         .fetch_all(&store.pool)
         .await
         .unwrap();
-    let names: std::collections::HashSet<String> = rows
-        .iter()
-        .map(|row| row.try_get("Key_name").unwrap())
-        .filter(|name: &String| name.starts_with("saysion_expiry_"))
-        .collect();
-    assert_eq!(names.len(), 1);
+    for prefix in ["saysion_expiry_", "saysion_principal_"] {
+        let names: std::collections::HashSet<String> = rows
+            .iter()
+            .map(|row| row.try_get("Key_name").unwrap())
+            .filter(|name: &String| name.starts_with(prefix))
+            .collect();
+        assert_eq!(names.len(), 1, "{prefix}");
+    }
     store.finish().await;
 }
 

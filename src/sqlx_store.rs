@@ -538,14 +538,33 @@ mod pg {
             sqlx::query(AssertSqlSafe(add_principal))
                 .execute(&mut *transaction)
                 .await?;
-            let principal_idx = format!(
-                "CREATE INDEX IF NOT EXISTS {} ON {} (principal) WHERE principal IS NOT NULL",
-                principal_index_name(table),
-                table
-            );
-            sqlx::query(AssertSqlSafe(principal_idx))
-                .execute(&mut *transaction)
-                .await?;
+            // Look up the relation before deriving an index name from the
+            // caller's spelling. Quoted and schema-qualified aliases can refer
+            // to the very same table.
+            let (has_principal,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM pg_index AS i \
+                 JOIN pg_class AS c ON c.oid = i.indexrelid \
+                 JOIN pg_am AS a ON a.oid = c.relam \
+                 JOIN pg_attribute AS p ON p.attrelid = i.indrelid AND p.attnum = i.indkey[0] \
+                 JOIN pg_opclass AS ops ON ops.oid = i.indclass[0] \
+                 WHERE i.indrelid = to_regclass($1) AND i.indisvalid AND i.indisready \
+                 AND a.amname = 'btree' AND i.indnkeyatts = 1 AND p.attname = 'principal' \
+                 AND i.indcollation[0] = p.attcollation AND ops.opcdefault \
+                 AND (i.indpred IS NULL OR pg_get_expr(i.indpred, i.indrelid) = '(principal IS NOT NULL)'))",
+            )
+            .bind(table)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !has_principal {
+                let principal_idx = format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {} (principal) WHERE principal IS NOT NULL",
+                    principal_index_name(table),
+                    table
+                );
+                sqlx::query(AssertSqlSafe(principal_idx))
+                    .execute(&mut *transaction)
+                    .await?;
+            }
             // A B-tree can supply the cleanup order in either scan direction.
             // Its key options are 0 for ASC NULLS LAST and 3 for DESC NULLS FIRST.
             let (indexed,): (bool,) = sqlx::query_as(
@@ -1057,7 +1076,10 @@ mod mysql {
         }
     }
 
-    async fn has_expiry_index(connection: &mut sqlx::MySqlConnection, table: &str) -> Result<bool> {
+    async fn existing_indexes(
+        connection: &mut sqlx::MySqlConnection,
+        table: &str,
+    ) -> Result<(bool, bool)> {
         let rows = sqlx::query(AssertSqlSafe(format!("SHOW INDEX FROM {table}")))
             .fetch_all(connection)
             .await?;
@@ -1081,23 +1103,24 @@ mod mysql {
                 .or_default()
                 .push((sequence, column, usable));
         }
+        let mut has_principal = false;
+        let mut has_expiry = false;
         for columns in indexes.values_mut() {
             columns.sort_by_key(|(sequence, ..)| *sequence);
-            if columns.len() == 2
-                && columns
-                    .iter()
-                    .zip([b"expires".as_slice(), b"id"])
-                    .enumerate()
-                    .all(|(position, ((sequence, name, usable), expected))| {
-                        *sequence == position as u64 + 1
-                            && *usable
-                            && name.is_some_and(|name| name.eq_ignore_ascii_case(expected))
-                    })
-            {
-                return Ok(true);
-            }
+            let matches = |expected: &[&[u8]]| {
+                columns.len() == expected.len()
+                    && columns.iter().zip(expected).enumerate().all(
+                        |(position, ((sequence, name, usable), expected))| {
+                            *sequence == position as u64 + 1
+                                && *usable
+                                && name.is_some_and(|name| name.eq_ignore_ascii_case(expected))
+                        },
+                    )
+            };
+            has_principal |= matches(&[b"principal"]);
+            has_expiry |= matches(&[b"expires", b"id"]);
         }
-        Ok(false)
+        Ok((has_principal, has_expiry))
     }
 
     // MySQL TEXT is byte-limited. Reject before dispatch even when the server's
@@ -1306,24 +1329,29 @@ mod mysql {
                 .execute(guard.conn_mut())
                 .await?;
             }
-            let principal_idx_sql = format!(
-                "CREATE INDEX {} ON {} (principal)",
-                principal_index_name(table),
-                table
-            );
-            if let Err(error) = sqlx::query(AssertSqlSafe(principal_idx_sql))
-                .execute(guard.conn_mut())
-                .await
-            {
-                let duplicate = error
-                    .as_database_error()
-                    .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-                    .is_some_and(|error| error.number() == 1061);
-                if !duplicate {
-                    return Err(error.into());
+            let (has_principal, has_expiry) = existing_indexes(guard.conn_mut(), table).await?;
+            if !has_principal {
+                let principal_idx_sql = format!(
+                    "CREATE INDEX {} ON {} (principal)",
+                    principal_index_name(table),
+                    table
+                );
+                if let Err(error) = sqlx::query(AssertSqlSafe(principal_idx_sql))
+                    .execute(guard.conn_mut())
+                    .await
+                {
+                    let duplicate = error
+                        .as_database_error()
+                        .and_then(|error| {
+                            error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                        })
+                        .is_some_and(|error| error.number() == 1061);
+                    if !duplicate {
+                        return Err(error.into());
+                    }
                 }
             }
-            if !has_expiry_index(guard.conn_mut(), table).await? {
+            if !has_expiry {
                 let sql = format!(
                     "CREATE INDEX {} ON {} (expires, id)",
                     expiry_index_name(table),
