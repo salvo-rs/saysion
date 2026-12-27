@@ -68,14 +68,14 @@ const MAX_BINARY_LEN: usize = (MAX_VALUE_LEN - PREFIX.len()) / 4 * 3;
 pub struct EncryptedCookieStore {
     cipher: XChaCha20Poly1305,
     fallback_ciphers: Vec<XChaCha20Poly1305>,
-    context: Option<Arc<[u8]>>,
+    context_aad: Option<Arc<[u8]>>,
 }
 
 impl fmt::Debug for EncryptedCookieStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EncryptedCookieStore")
             .field("fallback_key_count", &self.fallback_ciphers.len())
-            .field("has_context", &self.context.is_some())
+            .field("has_context", &self.context_aad.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -86,7 +86,7 @@ impl EncryptedCookieStore {
         Ok(Self {
             cipher: Self::derive_cipher(key.as_ref())?,
             fallback_ciphers: Vec::new(),
-            context: None,
+            context_aad: None,
         })
     }
 
@@ -95,7 +95,12 @@ impl EncryptedCookieStore {
     /// Ciphertexts encrypted under a different context (or with no context)
     /// fail authentication and load as `None`.
     pub fn with_context(mut self, context: impl AsRef<[u8]>) -> Self {
-        self.context = Some(Arc::from(context.as_ref()));
+        let ctx = context.as_ref();
+        let mut aad = Vec::with_capacity(CONTEXT_DOMAIN.len() + 8 + ctx.len());
+        aad.extend_from_slice(CONTEXT_DOMAIN);
+        aad.extend_from_slice(&(ctx.len() as u64).to_le_bytes());
+        aad.extend_from_slice(ctx);
+        self.context_aad = Some(aad.into());
         self
     }
 
@@ -117,17 +122,8 @@ impl EncryptedCookieStore {
         Ok(XChaCha20Poly1305::new((&derived).into()))
     }
 
-    fn aad(&self) -> Vec<u8> {
-        match self.context.as_deref() {
-            Some(ctx) => {
-                let mut aad = Vec::with_capacity(CONTEXT_DOMAIN.len() + 8 + ctx.len());
-                aad.extend_from_slice(CONTEXT_DOMAIN);
-                aad.extend_from_slice(&(ctx.len() as u64).to_le_bytes());
-                aad.extend_from_slice(ctx);
-                aad
-            }
-            None => DOMAIN.to_vec(),
-        }
+    fn aad(&self) -> &[u8] {
+        self.context_aad.as_deref().unwrap_or(DOMAIN)
     }
 }
 
@@ -158,7 +154,7 @@ impl ClientSessionCodec for EncryptedCookieStore {
         let plaintext = if self.fallback_ciphers.is_empty() {
             if self
                 .cipher
-                .decrypt_inout_detached(&nonce, &aad, ciphertext.into(), &tag)
+                .decrypt_inout_detached(&nonce, aad, ciphertext.into(), &tag)
                 .is_err()
             {
                 return Ok(None);
@@ -171,7 +167,7 @@ impl ClientSessionCodec for EncryptedCookieStore {
                 candidate.clear();
                 candidate.extend_from_slice(ciphertext);
                 if cipher
-                    .decrypt_inout_detached(&nonce, &aad, candidate.as_mut_slice().into(), &tag)
+                    .decrypt_inout_detached(&nonce, aad, candidate.as_mut_slice().into(), &tag)
                     .is_ok()
                 {
                     ciphertext.copy_from_slice(&candidate);
@@ -216,7 +212,7 @@ impl ClientSessionCodec for EncryptedCookieStore {
             let aad = self.aad();
             let tag = self
                 .cipher
-                .encrypt_inout_detached(&nonce, &aad, (&mut payload_buf[..len]).into())
+                .encrypt_inout_detached(&nonce, aad, (&mut payload_buf[..len]).into())
                 .map_err(|_| crate::SessionError::codec("session AEAD encryption failed"))?;
             tag_buf.copy_from_slice(tag.as_slice());
             (len, revision)
