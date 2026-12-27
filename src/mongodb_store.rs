@@ -270,7 +270,7 @@ impl MongoDbStore {
         let result = self
             .coll()
             .update_one(
-                doc! { "_id": &id },
+                lookup_filter(&id, &jiff::Timestamp::now()),
                 doc! { "$set": { "expires_at": expires_at, "touched": touched } },
             )
             .await?;

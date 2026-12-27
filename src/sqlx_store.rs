@@ -415,6 +415,7 @@ macro_rules! impl_sqlx_session_store {
             .bind(&$new_prefix)
             .bind(&$expiry_json)
             .bind(&$id)
+            .bind(now_unix())
             .execute(&$self.pool)
             .await?
     };
@@ -436,6 +437,13 @@ macro_rules! impl_sqlx_session_store {
             .bind(&$expected_prefix)
             .bind(&$expiry_json)
             .bind(&$id)
+            .bind(now_unix())
+            .bind(&$expected_prefix)
+            .bind(&$expected_prefix)
+            .bind(&$expected_prefix)
+            .bind(&$new_prefix)
+            .bind(&$expected_prefix)
+            .bind(&$expiry_json)
             .execute(&$self.pool)
             .await?
     };
@@ -464,7 +472,7 @@ mod pg {
              WHEN starts_with(session, $2) AND strpos(substr(session, char_length($2) + 1), ',\"data\":') > 0 \
              THEN $3 || substr(session, char_length($2) + strpos(substr(session, char_length($2) + 1), ',\"data\":')) \
              ELSE jsonb_set(session::jsonb, '{{expiry}}', $4::jsonb, true)::text \
-             END WHERE id = $5"
+             END WHERE id = $5 AND (expires IS NULL OR expires >= $6)"
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = $1");
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = $1");
@@ -473,7 +481,7 @@ mod pg {
         let cleanup = format!(
             "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < $1 \
              AND id IN (SELECT id FROM {table} WHERE expires IS NOT NULL AND expires < $1 \
-             ORDER BY expires, id LIMIT $2)"
+             ORDER BY expires, id LIMIT $2 FOR UPDATE SKIP LOCKED)"
         );
         Arc::new(PrebuiltSql {
             table,
@@ -883,7 +891,7 @@ mod sqlite {
              WHEN substr(session, 1, length(?2)) = ?2 AND instr(substr(session, length(?2) + 1), ',\"data\":') > 0 \
              THEN ?3 || substr(session, length(?2) + instr(substr(session, length(?2) + 1), ',\"data\":')) \
              ELSE json_set(session, '$.expiry', json(?4)) \
-             END WHERE id = ?5"
+             END WHERE id = ?5 AND (expires IS NULL OR expires >= ?6)"
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");
@@ -1171,12 +1179,17 @@ mod mysql {
             format!("INSERT INTO {table} (id, expires, session, principal) VALUES (?, ?, ?, ?)");
         let update =
             format!("UPDATE {table} SET expires = ?, session = ?, principal = ? WHERE id = ?");
-        let touch = format!(
-            "UPDATE {table} SET expires = ?, session = CASE \
+        // Check the actual post-touch JSON in the same statement, including
+        // legacy layouts, before a permissive SQL mode can truncate TEXT.
+        let updated_json = "CASE \
              WHEN LEFT(session, CHAR_LENGTH(?)) = ? AND LOCATE(',\"data\":', session, CHAR_LENGTH(?) + 1) > 0 \
              THEN CONCAT(?, SUBSTRING(session, LOCATE(',\"data\":', session, CHAR_LENGTH(?) + 1))) \
              ELSE JSON_SET(session, '$.expiry', CAST(? AS JSON)) \
-             END WHERE id = ?"
+             END";
+        let touch = format!(
+            "UPDATE {table} SET expires = ?, session = {updated_json} \
+             WHERE id = ? AND (expires IS NULL OR expires >= ?) \
+             AND OCTET_LENGTH({updated_json}) <= {MAX_SESSION_JSON_BYTES}"
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");

@@ -461,3 +461,33 @@ async fn mysql_prefix_index_does_not_replace_the_full_expiry_index() {
         "preserve prefix index and add full cleanup index"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires MySQL"]
+async fn touch_refuses_to_truncate_a_full_text_column() {
+    let store = fresh_store().await;
+    let cookie = store.store_session(Session::new()).await.unwrap().unwrap();
+    let mut loaded = store.load_session(cookie.clone()).await.unwrap().unwrap();
+    // JSON permits trailing whitespace. The initial expiry is null and
+    // replacing it with a timestamp must not silently discard any bytes.
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {} SET session = CONCAT(session, SPACE(65535 - OCTET_LENGTH(session)))",
+        store.table
+    )))
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    loaded.expire_in(Duration::from_secs(300));
+    let error = store.touch_session(loaded).await.unwrap_err();
+    assert!(error.downcast_ref::<saysion::SessionConflict>().is_some());
+    assert!(
+        store
+            .load_session(cookie)
+            .await
+            .unwrap()
+            .unwrap()
+            .expiry()
+            .is_none()
+    );
+    store.finish().await;
+}

@@ -50,8 +50,11 @@ if not raw then
     return 0
 end
 local ok, parsed = pcall(cjson.decode, raw)
+if not ok or type(parsed) ~= 'table' then
+    return -1
+end
 local pkey = ''
-if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
+if type(parsed.principal) == 'string' then
     pkey = ARGV[8] .. parsed.principal
 end
 local ttl = tonumber(ARGV[3])
@@ -93,7 +96,7 @@ if pkey ~= '' and ARGV[4] ~= '' then
     end
 end
 return 1";
-const TOUCH_SHA1: &str = "84457e66c5b1e78ca6721cda1d6677fbc065ce0f";
+const TOUCH_SHA1: &str = "b0cd20b4431ca177c066009cb50c84f80cc0b351";
 
 fn is_no_script_error(error: &redis::RedisError) -> bool {
     error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)

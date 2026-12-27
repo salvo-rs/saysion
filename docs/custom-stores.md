@@ -84,7 +84,7 @@ successful deletion. A superseded clone targets
 only its own old identity. Revoking a whole family after a completed rotation
 requires application-level generations or session-family tracking.
 
-The synchronous `prepare_delete()` helper only selects an ID and marks
+The synchronous `prepare_delete()?` helper rejects unverified identities, selects an ID and marks
 destruction. It does not wait for pending writes. The old `save.complete()`
 helper assumes the store supplies its own equivalent coordination; asynchronous
 implementations must not combine these unguarded helpers and claim coordinated
