@@ -355,6 +355,9 @@ macro_rules! impl_sqlx_session_store {
 
             async fn destroy_session(&self, mut session: Session) -> crate::Result {
                 let deletion = session.begin_delete().await?;
+                if !deletion.requires_backend_delete() {
+                    return Ok(());
+                }
                 sqlx::query(AssertSqlSafe(self.sql.delete_one.as_str()))
                     .bind(deletion.id())
                     .execute(&self.pool)

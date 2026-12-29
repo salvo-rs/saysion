@@ -64,8 +64,12 @@ lifecycle records this uncertain outcome, and later coordinated deletion of
 that lineage returns an error rather than reporting a guarantee it cannot
 provide. Reload confirmed backend state to resolve it. The public protocol uses
 `SessionSave::begin_write` / `complete_with_guard` and `Session::begin_delete`;
-synchronous ID selection alone does not provide this coordination. No
-synchronous lock is held across backend awaits.
+synchronous ID selection alone does not provide this coordination. For a fresh
+session that never loaded from a store and never initiated a save,
+`SessionDeleteGuard::requires_backend_delete()` returns `false`, allowing
+server-side stores to skip both random identity generation and redundant
+backend deletion while still marking the lineage destroyed. No synchronous lock
+is held across backend awaits.
 
 ## Concurrent data updates
 
@@ -95,5 +99,12 @@ which case the conditional save returns `SessionConflict` instead.
 Backend substitution can therefore change long-request renewal behavior. For a
 fixed maximum login lifetime, retain a separate original authentication time or
 maximum deadline and enforce it when authorizing and renewing, rather than
-deriving it only from the sliding session expiry. A destroyed or removed
-identity still cannot be recreated by an ordinary stale server-side save.
+deriving it only from the sliding session expiry. Middleware implementing
+sliding expiration can use `Session::expire_in_if_remaining_below` (or
+`Session::try_expire_in_if_remaining_below`) to renew expiry and call
+`touch_session` only when the remaining lifetime drops below a threshold.
+Stateless `SignedCookieStore` and `EncryptedCookieStore` also accept an
+optional `.with_max_lifetime(...)` cap to clamp newly encoded expiries and
+reject unbounded or excessively far-future cookies without altering the wire
+format. A destroyed or removed identity still cannot be recreated by an
+ordinary stale server-side save.

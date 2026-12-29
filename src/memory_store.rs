@@ -356,6 +356,9 @@ impl MemoryStore {
 
     async fn destroy_inner(&self, mut session: Session) -> Result {
         let deletion = session.begin_delete().await?;
+        if !deletion.requires_backend_delete() {
+            return Ok(());
+        }
         let slot = &self.inner.shards[shard_index(deletion.id())];
         let removed = {
             let mut state = slot.lock.write().await;

@@ -305,6 +305,9 @@ impl MongoDbStore {
 
     async fn destroy_inner(&self, mut session: Session) -> Result {
         let deletion = session.begin_delete().await?;
+        if !deletion.requires_backend_delete() {
+            return Ok(());
+        }
         self.coll()
             .delete_one(doc! { "_id": deletion.id() })
             .await?;

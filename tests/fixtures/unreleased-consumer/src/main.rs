@@ -19,13 +19,23 @@ async fn typecheck_guarded_write(save: SessionSave) -> saysion::Result {
 
 async fn typecheck_guarded_delete(mut session: Session) -> saysion::Result {
     let deletion: SessionDeleteGuard = session.begin_delete().await?;
+    let _needs_backend: bool = deletion.requires_backend_delete();
     let _target: &str = deletion.id();
     Ok(())
 }
 
 fn main() -> saysion::Result {
-    let store = SignedCookieStore::new([42; 32])?;
+    let store = SignedCookieStore::new([42; 32])?
+        .with_max_lifetime(std::time::Duration::from_secs(3600));
     let mut session = Session::new();
+    let _renewed: bool = session.expire_in_if_remaining_below(
+        std::time::Duration::from_secs(1800),
+        std::time::Duration::from_secs(600),
+    );
+    let _try_renewed: bool = session.try_expire_in_if_remaining_below(
+        std::time::Duration::from_secs(1800),
+        std::time::Duration::from_secs(600),
+    )?;
     session.insert("user_id", 42_u64)?;
     assert!(session.needs_persist());
     let _save = store.store_session(session);

@@ -69,3 +69,32 @@ async fn sqlite_first_save_and_same_lineage_deletion_have_a_consistent_outcome()
     std::fs::remove_file(filename)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_never_saved_destruction_skips_pool_and_delete_query() -> saysion::Result {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    let store = SqlxSqliteStore::new(pool.clone());
+    store.migrate().await?;
+
+    // Hold the sole SQLite connection: any backend DELETE attempt would block
+    // forever. Destroying a never-saved session must short-circuit locally.
+    let blocker = pool.acquire().await?;
+    let mut unsaved = Session::new();
+    unsaved.insert("draft", "never-persisted")?;
+    let observer = unsaved.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        store.destroy_session(unsaved),
+    )
+    .await
+    .expect("never-saved session deletion must not acquire a DB connection")?;
+    assert!(observer.is_destroyed());
+    let err = store.store_session(observer).await.unwrap_err();
+    assert!(err.downcast_ref::<SessionConflict>().is_some());
+    drop(blocker);
+    assert_eq!(store.count().await?, 0);
+    Ok(())
+}

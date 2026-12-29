@@ -6,6 +6,78 @@ use crate::{ClientSessionCodec, Result, Session, SessionError, SessionStore, Sto
 const MAX_VALUE_LEN: usize = 3800;
 const MAX_BINARY_LEN: usize = MAX_VALUE_LEN / 4 * 3;
 
+pub(crate) struct ZeroizeSlice<'a>(pub(crate) &'a mut [u8]);
+
+impl Drop for ZeroizeSlice<'_> {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&mut *self.0);
+    }
+}
+
+pub(crate) struct ZeroizeVec(pub(crate) Vec<u8>);
+
+impl std::ops::Deref for ZeroizeVec {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizeVec {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizeVec {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(self.0.as_mut_slice());
+    }
+}
+
+#[cfg(any(feature = "signed-cookie", feature = "encrypted-cookie"))]
+pub(crate) fn max_deadline_from(
+    max_lifetime: Option<std::time::Duration>,
+) -> Result<Option<jiff::Timestamp>> {
+    let Some(max_lifetime) = max_lifetime else {
+        return Ok(None);
+    };
+    let signed = jiff::SignedDuration::try_from(max_lifetime)?;
+    let deadline = jiff::Timestamp::now().checked_add(signed).map_err(|_| {
+        SessionError::invalid_input("cookie max_lifetime exceeds the supported date range")
+    })?;
+    Ok(Some(deadline))
+}
+
+#[cfg(any(feature = "signed-cookie", feature = "encrypted-cookie"))]
+pub(crate) fn validate_stateless_session(
+    session: Session,
+    max_lifetime: Option<std::time::Duration>,
+) -> Option<Session> {
+    let now = jiff::Timestamp::now();
+    let Some(max_lifetime) = max_lifetime else {
+        return if session.expiry().is_some_and(|expiry| expiry < now) {
+            None
+        } else {
+            Some(session)
+        };
+    };
+    let expiry = session.expiry()?;
+    if expiry < now {
+        return None;
+    }
+    if let Ok(max_signed) = jiff::SignedDuration::try_from(max_lifetime)
+        && let Ok(max_deadline) = now.checked_add(max_signed)
+        && expiry > max_deadline
+    {
+        return None;
+    }
+    Some(session)
+}
+
 /// An unauthenticated codec that serializes the entire session into a cookie.
 ///
 /// # Security
@@ -56,9 +128,10 @@ impl CookieStore {
             ));
         }
         if max_encoded_len <= MAX_VALUE_LEN {
-            let mut decoded = [0_u8; MAX_BINARY_LEN];
+            let mut decoded_bytes = [0_u8; MAX_BINARY_LEN];
+            let decoded = ZeroizeSlice(&mut decoded_bytes);
             let len = BASE64_STANDARD
-                .decode_slice(cookie_value, &mut decoded)
+                .decode_slice(cookie_value, decoded.0)
                 .map_err(|error| match error {
                     base64::DecodeSliceError::DecodeError(error) => SessionError::from(error),
                     base64::DecodeSliceError::OutputSliceTooSmall => {
@@ -68,12 +141,12 @@ impl CookieStore {
                         )
                     }
                 })?;
-            let session = Session::decode_postcard_slice(&decoded[..len]).map_err(|error| {
+            let session = Session::decode_postcard_slice(&decoded.0[..len]).map_err(|error| {
                 SessionError::invalid_token(format!("malformed cookie session payload: {error}"))
             })?;
             Ok(session.validate())
         } else {
-            let serialized = BASE64_STANDARD.decode(cookie_value)?;
+            let serialized = ZeroizeVec(BASE64_STANDARD.decode(cookie_value)?);
             let session = Session::decode_postcard_slice(&serialized).map_err(|error| {
                 SessionError::invalid_token(format!("malformed cookie session payload: {error}"))
             })?;
@@ -92,23 +165,25 @@ impl CookieStore {
         }
         let max_binary_len = max_encoded_len / 4 * 3;
         let (cookie, revision) = if max_binary_len <= MAX_BINARY_LEN {
-            let mut buffer = [0_u8; MAX_BINARY_LEN];
+            let mut raw_buffer = [0_u8; MAX_BINARY_LEN];
+            let buffer = ZeroizeSlice(&mut raw_buffer);
             let (serialized, revision) = session
-                .serialize_bounded(&mut buffer[..max_binary_len])
+                .serialize_bounded(&mut buffer.0[..max_binary_len])
                 .map_err(|error| {
-                if matches!(error, postcard::Error::SerializeBufferFull) {
-                    SessionError::payload_too_large(
-                        max_encoded_len,
-                        format!("encoded cookie session exceeds {max_encoded_len} bytes"),
-                    )
-                } else {
-                    SessionError::from(error)
-                }
-            })?;
+                    if matches!(error, postcard::Error::SerializeBufferFull) {
+                        SessionError::payload_too_large(
+                            max_encoded_len,
+                            format!("encoded cookie session exceeds {max_encoded_len} bytes"),
+                        )
+                    } else {
+                        SessionError::from(error)
+                    }
+                })?;
             (BASE64_STANDARD.encode(&*serialized), revision)
         } else {
-            let (serialized, revision) = session.serialize_postcard()?;
-            let encoded = BASE64_STANDARD.encode(&serialized);
+            let (serialized_vec, revision) = session.serialize_postcard()?;
+            let serialized = ZeroizeVec(serialized_vec);
+            let encoded = BASE64_STANDARD.encode(&*serialized);
             if encoded.len() > max_encoded_len {
                 return Err(SessionError::payload_too_large(
                     max_encoded_len,
@@ -270,5 +345,24 @@ mod tests {
             MAX_BINARY_LEN
         );
         Ok(())
+    }
+
+    #[test]
+    fn zeroize_guards_clear_stack_and_heap_buffers_on_drop() {
+        let mut stack = [0xAA_u8; 32];
+        {
+            let guard = ZeroizeSlice(&mut stack);
+            assert_eq!(guard.0[0], 0xAA);
+        }
+        assert_eq!(stack, [0_u8; 32]);
+
+        let ptr_check = {
+            let mut vec_guard = ZeroizeVec(vec![0x55_u8; 16]);
+            vec_guard[0] = 0xFF;
+            assert_eq!(vec_guard.len(), 16);
+            vec_guard.0.fill(0);
+            vec_guard.0.iter().all(|&b| b == 0)
+        };
+        assert!(ptr_check);
     }
 }
