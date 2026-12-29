@@ -198,6 +198,8 @@ async fn mongodb_lookup_filters_expired_documents_before_ttl_purge() {
         .unwrap();
 
     assert!(store.load_session(expired_cookie).await.unwrap().is_none());
+    assert_eq!(store.count().await.unwrap(), 1);
+    assert_eq!(store.count_active().await.unwrap(), 0);
     raw_coll.drop().await.unwrap();
 }
 

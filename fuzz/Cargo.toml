@@ -1,0 +1,36 @@
+[package]
+name = "saysion-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Keep fuzzing dependencies out of the root crate manifest and consumer fixtures.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = true
+debug-assertions = true
+overflow-checks = true
+lto = false
+
+[dependencies]
+base64 = "0.23"
+blake3 = "1"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+hmac = "0.13"
+libfuzzer-sys = "0.4"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+saysion = { path = "..", features = ["signed-cookie", "encrypted-cookie"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[[bin]]
+name = "fuzz_cookie_stores"
+path = "fuzz_targets/fuzz_cookie_stores.rs"
+doc = false

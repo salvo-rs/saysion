@@ -114,3 +114,7 @@ jobs:
         run: cargo +nightly fmt --manifest-path tests/fixtures/mongodb-proxy-debug/Cargo.toml -- --check
       - name: Test downstream MongoDB proxy Debug redaction without services
         run: cargo test --manifest-path tests/fixtures/mongodb-proxy-debug/Cargo.toml
+      - name: Check cookie codec fuzz target formatting
+        run: cargo +nightly fmt --manifest-path fuzz/Cargo.toml -- --check
+      - name: Replay cookie codec fuzz corpus
+        run: cargo test --manifest-path fuzz/Cargo.toml

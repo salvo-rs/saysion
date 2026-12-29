@@ -49,7 +49,106 @@ async fn assert_principal_revocation<S: PrincipalSessionStore>(store: &S) -> say
     let _ = store.store_session(loaded_bob).await?;
     assert_eq!(store.destroy_principal("user:bob").await?, 0);
 
+    // Selective revocation (`destroy_principal_except`) revokes all other devices
+    // (both timed and permanent) while keeping the caller's rotated session active.
+    let mut current = Session::new();
+    current.set_principal("user:carol");
+    current.insert("device", "desktop")?;
+    current.expire_in(std::time::Duration::from_secs(600));
+    let initial_cookie = store.store_session(current).await?.unwrap();
+
+    let mut tablet = Session::new();
+    tablet.set_principal("user:carol");
+    tablet.insert("device", "tablet")?;
+    let tablet_cookie = store.store_session(tablet).await?.unwrap();
+
+    let mut phone = Session::new();
+    phone.set_principal("user:carol");
+    phone.insert("device", "phone")?;
+    phone.expire_in(std::time::Duration::from_secs(120));
+    let phone_cookie = store.store_session(phone).await?.unwrap();
+
+    let mut other_user = Session::new();
+    other_user.set_principal("user:dave");
+    let dave_cookie = store.store_session(other_user).await?.unwrap();
+
+    // Simulate password change: rotate the current session, persist it, then
+    // revoke every other session for Carol using the new rotated session ID.
+    let mut rotated_current = store.load_session(initial_cookie.clone()).await?.unwrap();
+    rotated_current.regenerate();
+    let keep_id = rotated_current.id();
+    let kept_cookie = store.store_session(rotated_current).await?.unwrap();
+    assert!(store.load_session(initial_cookie).await?.is_none());
+
+    assert_eq!(
+        store
+            .destroy_principal_except("user:carol", &keep_id)
+            .await?,
+        2
+    );
+    assert!(store.load_session(kept_cookie.clone()).await?.is_some());
+    assert!(store.load_session(tablet_cookie).await?.is_none());
+    assert!(store.load_session(phone_cookie).await?.is_none());
+    assert!(store.load_session(dave_cookie.clone()).await?.is_some());
+
+    // Calling again with the same `keep_id` removes nothing.
+    assert_eq!(
+        store
+            .destroy_principal_except("user:carol", &keep_id)
+            .await?,
+        0
+    );
+
+    // Passing an ID belonging to another principal (or a non-existent ID) revokes
+    // Carol's remaining session without touching Dave's session.
+    let dave_id = Session::id_from_cookie_value(&dave_cookie)?;
+    assert_eq!(
+        store
+            .destroy_principal_except("user:carol", &dave_id)
+            .await?,
+        1
+    );
+    assert!(store.load_session(kept_cookie).await?.is_none());
+    assert!(store.load_session(dave_cookie).await?.is_some());
+    assert_eq!(store.destroy_principal("user:dave").await?, 1);
+
     Ok(())
+}
+
+#[tokio::test]
+async fn custom_principal_store_inherits_default_unsupported_destroy_principal_except() {
+    struct MinimalPrincipalStore;
+
+    impl SessionStore for MinimalPrincipalStore {
+        fn capabilities(&self) -> saysion::StoreCapabilities {
+            saysion::StoreCapabilities::SERVER_SIDE
+        }
+
+        async fn load_session(&self, _cookie_value: String) -> saysion::Result<Option<Session>> {
+            Ok(None)
+        }
+
+        async fn store_session(&self, _session: Session) -> saysion::Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    impl PrincipalSessionStore for MinimalPrincipalStore {
+        async fn destroy_principal(&self, _principal: &str) -> saysion::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    let store = MinimalPrincipalStore;
+    assert_eq!(store.destroy_principal("alice").await.unwrap(), 0);
+    let err = store
+        .destroy_principal_except("alice", "keep-id")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        saysion::SessionError::UnsupportedOperation("destroy_principal_except")
+    ));
 }
 
 #[tokio::test]

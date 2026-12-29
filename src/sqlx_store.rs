@@ -32,8 +32,10 @@ struct PrebuiltSql {
     touch: String,
     delete_one: String,
     delete_by_principal: String,
+    delete_by_principal_except: String,
     clear: String,
     count: String,
+    count_active: String,
     cleanup: String,
 }
 
@@ -146,7 +148,7 @@ macro_rules! impl_sqlx_session_store {
         #[derive(Clone)]
         pub struct $Store {
             pool: $Pool,
-            sql: Arc<PrebuiltSql>,
+            pub(super) sql: Arc<PrebuiltSql>,
         }
 
         impl std::fmt::Debug for $Store {
@@ -205,9 +207,27 @@ macro_rules! impl_sqlx_session_store {
                     .rows_affected())
             }
 
-            /// Returns the number of stored sessions.
+            /// Returns the total number of stored session rows, including
+            /// expired rows that have not yet been removed by cleanup.
             pub async fn count(&self) -> crate::Result<i64> {
                 let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(self.sql.count.as_str()))
+                    .fetch_one(&self.pool)
+                    .await?;
+                Ok(n)
+            }
+
+            /// Returns the number of active (unexpired) session rows using the
+            /// indexed Unix-second `expires` column (`expires IS NULL OR
+            /// expires >= now`).
+            ///
+            /// Because `expires` is stored at 1-second granularity (floored to
+            /// whole Unix seconds so sub-second sessions remain loadable
+            /// throughout their final second), rows that expired earlier within
+            /// the current Unix second remain included until the next second
+            /// boundary without deserializing stored JSON payloads.
+            pub async fn count_active(&self) -> crate::Result<i64> {
+                let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(self.sql.count_active.as_str()))
+                    .bind(now_unix())
                     .fetch_one(&self.pool)
                     .await?;
                 Ok(n)
@@ -222,11 +242,45 @@ macro_rules! impl_sqlx_session_store {
             pub async fn destroy_principal(&self, principal: &str) -> crate::Result<u64> {
                 impl_sqlx_session_store!(@revoke $revocation_mode, self, principal)
             }
+
+            /// Delete all sessions bound to `principal` except the session row
+            /// whose `id` equals `keep_id`, returning the number of rows
+            /// removed.
+            ///
+            /// On PostgreSQL, this briefly blocks writes to the session table
+            /// so in-flight identity rotations of sibling sessions cannot
+            /// escape revocation. Ordinary reads remain available.
+            pub async fn destroy_principal_except(
+                &self,
+                principal: &str,
+                keep_id: &str,
+            ) -> crate::Result<u64> {
+                impl_sqlx_session_store!(
+                    @revoke_except $revocation_mode,
+                    self,
+                    principal,
+                    keep_id
+                )
+            }
+        }
+
+        impl crate::ActiveSessionStore for $Store {
+            async fn count_active(&self) -> crate::Result<u64> {
+                Ok(u64::try_from(<$Store>::count_active(self).await?)?)
+            }
         }
 
         impl crate::PrincipalSessionStore for $Store {
             async fn destroy_principal(&self, principal: &str) -> crate::Result<u64> {
                 <$Store>::destroy_principal(self, principal).await
+            }
+
+            async fn destroy_principal_except(
+                &self,
+                principal: &str,
+                keep_id: &str,
+            ) -> crate::Result<u64> {
+                <$Store>::destroy_principal_except(self, principal, keep_id).await
             }
         }
 
@@ -403,6 +457,34 @@ macro_rules! impl_sqlx_session_store {
             .await?
             .rows_affected())
     };
+    (@revoke_except postgres, $self:ident, $principal:ident, $keep_id:ident) => {{
+        let mut tx = $self.pool.begin().await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
+            $self.sql.table
+        )))
+        .execute(&mut *tx)
+        .await?;
+        let removed =
+            sqlx::query(AssertSqlSafe($self.sql.delete_by_principal_except.as_str()))
+                .bind($principal)
+                .bind($keep_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        tx.commit().await?;
+        Ok(removed)
+    }};
+    (@revoke_except direct, $self:ident, $principal:ident, $keep_id:ident) => {
+        Ok(
+            sqlx::query(AssertSqlSafe($self.sql.delete_by_principal_except.as_str()))
+                .bind($principal)
+                .bind($keep_id)
+                .execute(&$self.pool)
+                .await?
+                .rows_affected(),
+        )
+    };
     (
         @exec_touch indexed,
         $self:ident,
@@ -479,8 +561,12 @@ mod pg {
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = $1");
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = $1");
+        let delete_by_principal_except =
+            format!("DELETE FROM {table} WHERE principal = $1 AND id <> $2");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
+        let count_active =
+            format!("SELECT COUNT(*) FROM {table} WHERE expires IS NULL OR expires >= $1");
         let cleanup = format!(
             "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < $1 \
              AND id IN (SELECT id FROM {table} WHERE expires IS NOT NULL AND expires < $1 \
@@ -494,8 +580,10 @@ mod pg {
             touch,
             delete_one,
             delete_by_principal,
+            delete_by_principal_except,
             clear,
             count,
+            count_active,
             cleanup,
         })
     }
@@ -917,8 +1005,12 @@ mod sqlite {
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");
+        let delete_by_principal_except =
+            format!("DELETE FROM {table} WHERE principal = ? AND id <> ?");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
+        let count_active =
+            format!("SELECT COUNT(*) FROM {table} WHERE expires IS NULL OR expires >= ?");
         let cleanup = format!(
             "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < ?1 \
              AND id IN (SELECT id FROM {table} WHERE expires IS NOT NULL AND expires < ?1 \
@@ -932,8 +1024,10 @@ mod sqlite {
             touch,
             delete_one,
             delete_by_principal,
+            delete_by_principal_except,
             clear,
             count,
+            count_active,
             cleanup,
         })
     }
@@ -1219,8 +1313,12 @@ mod mysql {
         );
         let delete_one = format!("DELETE FROM {table} WHERE id = ?");
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");
+        let delete_by_principal_except =
+            format!("DELETE FROM {table} WHERE principal = ? AND id <> ?");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
+        let count_active =
+            format!("SELECT COUNT(*) FROM {table} WHERE expires IS NULL OR expires >= ?");
         let cleanup = format!(
             "DELETE FROM {table} WHERE expires IS NOT NULL AND expires < ? \
              ORDER BY expires, id LIMIT ?"
@@ -1233,8 +1331,10 @@ mod mysql {
             touch,
             delete_one,
             delete_by_principal,
+            delete_by_principal_except,
             clear,
             count,
+            count_active,
             cleanup,
         })
     }
@@ -1384,3 +1484,57 @@ mod mysql {
 
 #[cfg(feature = "sqlx-mysql")]
 pub use mysql::SqlxMySqlStore;
+
+#[cfg(test)]
+mod sql_builder_tests {
+    #[cfg(feature = "sqlx-postgres")]
+    #[tokio::test]
+    async fn postgres_prebuilt_sql_uses_expected_predicates() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:9/unused")
+            .unwrap();
+        let store = super::SqlxPostgresStore::new(pool).with_table("app.sessions");
+        assert_eq!(
+            store.sql.delete_by_principal_except,
+            "DELETE FROM app.sessions WHERE principal = $1 AND id <> $2"
+        );
+        assert_eq!(
+            store.sql.count_active,
+            "SELECT COUNT(*) FROM app.sessions WHERE expires IS NULL OR expires >= $1"
+        );
+    }
+
+    #[cfg(feature = "sqlx-sqlite")]
+    #[tokio::test]
+    async fn sqlite_prebuilt_sql_uses_expected_predicates() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        let store = super::SqlxSqliteStore::new(pool).with_table("sessions");
+        assert_eq!(
+            store.sql.delete_by_principal_except,
+            "DELETE FROM sessions WHERE principal = ? AND id <> ?"
+        );
+        assert_eq!(
+            store.sql.count_active,
+            "SELECT COUNT(*) FROM sessions WHERE expires IS NULL OR expires >= ?"
+        );
+    }
+
+    #[cfg(feature = "sqlx-mysql")]
+    #[tokio::test]
+    async fn mysql_prebuilt_sql_uses_expected_predicates() {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://unused:unused@127.0.0.1:9/unused")
+            .unwrap();
+        let store = super::SqlxMySqlStore::new(pool).with_table("`app`.`sessions`");
+        assert_eq!(
+            store.sql.delete_by_principal_except,
+            "DELETE FROM `app`.`sessions` WHERE principal = ? AND id <> ?"
+        );
+        assert_eq!(
+            store.sql.count_active,
+            "SELECT COUNT(*) FROM `app`.`sessions` WHERE expires IS NULL OR expires >= ?"
+        );
+    }
+}
