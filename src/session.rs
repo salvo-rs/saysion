@@ -112,6 +112,16 @@ pub(crate) struct SessionShared {
     lifecycle: crate::session_lifecycle::Lifecycle,
 }
 
+impl SessionShared {
+    pub(crate) fn current_id_owned(&self) -> String {
+        self.data
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .current_id()
+            .to_owned()
+    }
+}
+
 impl SessionData {
     fn initial_pair(&self) -> &(String, String) {
         self.initial_identity.get_or_init(generate_server_identity)
@@ -515,10 +525,12 @@ fn expires_in_from(expiry: Option<Timestamp>) -> Option<std::time::Duration> {
 fn generate_server_identity() -> (String, String) {
     #[cfg(test)]
     IDENTITY_GENERATIONS.with(|count| count.set(count.get() + 1));
-    let mut raw = [0u8; SERVER_COOKIE_BYTES];
-    rand::rng().fill_bytes(&mut raw);
-    let cookie_value = BASE64_STANDARD.encode(raw);
-    let hash = blake3::hash(&raw);
+    let mut raw_bytes = [0u8; SERVER_COOKIE_BYTES];
+    let raw = crate::cookie_store::ZeroizeSlice(&mut raw_bytes);
+    rand::rng().fill_bytes(raw.0);
+    let cookie_value = BASE64_STANDARD.encode(&*raw.0);
+    let hash = blake3::hash(raw.0);
+    drop(raw);
     let id = BASE64_STANDARD.encode(hash.as_bytes());
     (cookie_value, id)
 }
@@ -753,7 +765,45 @@ impl Session {
         &self,
         buffer: &'buffer mut [u8],
     ) -> Result<(&'buffer mut [u8], SaveRevision), postcard::Error> {
-        self.serialize_with(|wire| postcard::to_slice(wire, buffer))
+        self.serialize_bounded_clamped(buffer, None)
+    }
+
+    /// Encode one bounded snapshot, clamping its expiry to `max_expiry` when set.
+    ///
+    /// If serialization fails (for example `SerializeBufferFull`), the session's
+    /// live expiry and revision remain unchanged.
+    pub(crate) fn serialize_bounded_clamped<'buffer>(
+        &self,
+        buffer: &'buffer mut [u8],
+        max_expiry: Option<Timestamp>,
+    ) -> Result<(&'buffer mut [u8], SaveRevision), postcard::Error> {
+        let shared = self.shared();
+        let mut data = shared
+            .data
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let effective_expiry = match (data.expiry, max_expiry) {
+            (Some(current), Some(limit)) => Some(current.min(limit)),
+            (None, Some(limit)) => Some(limit),
+            (current, None) => current,
+        };
+        let target_id = data.current_id().to_owned();
+        let payload = {
+            let wire = WireSession {
+                id: &target_id,
+                expiry: effective_expiry,
+                data: &data.values,
+                principal: data.principal.as_deref(),
+            };
+            postcard::to_slice(&wire, buffer)?
+        };
+        if data.expiry != effective_expiry {
+            data.expiry = effective_expiry;
+            data.revision = data.revision.wrapping_add(1);
+        }
+        let revision = SaveRevision::capture(shared, &mut data);
+        self.record_captured_write(&target_id, &data);
+        Ok((payload, revision))
     }
 
     /// Acknowledge only the data represented by a successfully saved snapshot.
@@ -768,15 +818,6 @@ impl Session {
     }
 
     fn checked_origin(&self, deleting: bool) -> crate::Result<Option<String>> {
-        let captured = self
-            .captured_write
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let current_id = captured
-            .as_ref()
-            .map(|c| c.target_id.clone())
-            .unwrap_or_else(|| self.id());
         let shared = self.shared();
         let origin = shared
             .persisted_id
@@ -784,24 +825,33 @@ impl Session {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         if origin.is_none()
-            && (!self.fresh || (!deleting && shared.creation_claimed.load(Ordering::Acquire)))
+            && (!self.fresh || (!deleting && shared.creation_claimed.load(Ordering::SeqCst)))
         {
             return Err(crate::SessionConflict.into());
         }
-        if let Some(id) = origin.as_deref()
-            && id != current_id
-        {
-            let rotation_from = match captured {
-                Some(c) => c.rotation_from,
-                None => shared
-                    .data
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .rotation_from
-                    .clone(),
+        if let Some(id) = origin.as_deref() {
+            let captured = self
+                .captured_write
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let current_id = match &captured {
+                Some(c) => c.target_id.clone(),
+                None => self.id(),
             };
-            if rotation_from.as_deref() != Some(id) {
-                return Err(crate::SessionConflict.into());
+            if id != current_id {
+                let rotation_from = match captured {
+                    Some(c) => c.rotation_from,
+                    None => shared
+                        .data
+                        .read()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .rotation_from
+                        .clone(),
+                };
+                if rotation_from.as_deref() != Some(id) {
+                    return Err(crate::SessionConflict.into());
+                }
             }
         }
         Ok(origin)
@@ -882,8 +932,14 @@ impl Session {
         if attempt.origin.is_none() {
             self.shared()
                 .creation_claimed
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .map_err(|_| crate::SessionConflict)?;
+            // Pair SeqCst with begin_delete(): if destruction raced with
+            // claiming creation, either begin_delete observes creation_claimed
+            // or we abort before issuing a write attempt.
+            if self.is_destroyed() {
+                return Err(crate::SessionConflict.into());
+            }
             // Never return creation authority after starting a write: a failed
             // or cancelled network future may already have created the record.
             // Only a confirmed successful save publishes a persisted identity.
@@ -1011,11 +1067,17 @@ impl Session {
     /// [`crate::SessionSave::origin`].
     pub async fn begin_delete(&mut self) -> crate::Result<crate::SessionDeleteGuard> {
         self.destroy();
-        let mut guard = self.shared().lifecycle.delete().await?;
+        let shared = Arc::clone(self.shared());
+        let mut guard = shared.lifecycle.delete(Arc::clone(&shared)).await?;
         // After the lifecycle barrier a claimed first write may already have
-        // compensated for destruction. Only a locally created session can
-        // still use its generated ID in that case.
-        guard.id = self.checked_origin(true)?.unwrap_or_else(|| self.id());
+        // compensated for destruction (or written through an unguarded custom
+        // store). Never-persisted fresh sessions that never claimed creation
+        // leave `requires_backend_delete()` false without invoking CSPRNG.
+        if let Some(origin) = self.checked_origin(true)? {
+            guard.set_backend_target(origin);
+        } else if shared.creation_claimed.load(Ordering::SeqCst) {
+            guard.set_backend_target(self.id());
+        }
         Ok(guard)
     }
 
@@ -1143,9 +1205,10 @@ impl Session {
         if string.len() != SERVER_COOKIE_ENCODED_LEN {
             return Err(base64::DecodeError::InvalidLength(string.len()));
         }
-        let mut decoded = [0; SERVER_COOKIE_BYTES];
+        let mut decoded_bytes = [0; SERVER_COOKIE_BYTES];
+        let decoded = crate::cookie_store::ZeroizeSlice(&mut decoded_bytes);
         let decoded_len = BASE64_STANDARD
-            .decode_slice(string, &mut decoded)
+            .decode_slice(string, decoded.0)
             .map_err(|error| match error {
                 base64::DecodeSliceError::DecodeError(error) => error,
                 base64::DecodeSliceError::OutputSliceTooSmall => {
@@ -1155,7 +1218,8 @@ impl Session {
         if decoded_len != SERVER_COOKIE_BYTES {
             return Err(base64::DecodeError::InvalidLength(string.len()));
         }
-        let hash = blake3::hash(&decoded);
+        let hash = blake3::hash(decoded.0);
+        drop(decoded);
         Ok(BASE64_STANDARD.encode(hash.as_bytes()))
     }
 
@@ -1701,6 +1765,83 @@ impl Session {
         })?;
         self.set_expiry(expiry);
         Ok(())
+    }
+
+    /// Assign an expiry `ttl` from now only when no expiry is set or the
+    /// remaining lifetime is strictly below `threshold`.
+    ///
+    /// Returns `true` if the expiry was set or updated, and `false` if the
+    /// session already has at least `threshold` remaining (leaving change
+    /// tracking untouched so read-only requests can skip backend `touch_session`
+    /// writes and redundant `Set-Cookie` headers).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ttl` cannot be represented as a supported expiry timestamp.
+    /// Use [`Self::try_expire_in_if_remaining_below`] for durations from
+    /// configuration or user input.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use std::time::Duration;
+    /// # use saysion::Session;
+    /// let mut session = Session::new();
+    /// assert!(
+    ///     session.expire_in_if_remaining_below(Duration::from_secs(1800), Duration::from_secs(600),)
+    /// );
+    /// session.reset_data_changed();
+    ///
+    /// // Plenty of lifetime remains (~1800s >= 600s), so renewal is skipped.
+    /// assert!(
+    ///     !session.expire_in_if_remaining_below(Duration::from_secs(1800), Duration::from_secs(600),)
+    /// );
+    /// assert!(!session.data_changed());
+    /// ```
+    pub fn expire_in_if_remaining_below(
+        &mut self,
+        ttl: std::time::Duration,
+        threshold: std::time::Duration,
+    ) -> bool {
+        self.try_expire_in_if_remaining_below(ttl, threshold)
+            .expect("session expiry exceeds the supported date range")
+    }
+
+    /// Assign an expiry `ttl` from now when no expiry is set or the remaining
+    /// lifetime is strictly below `threshold`, without panicking on an
+    /// excessive `ttl`.
+    ///
+    /// Returns `Ok(true)` when the expiry was set or updated, and `Ok(false)`
+    /// when an existing expiry already has at least `threshold` remaining (or
+    /// already equals the new deadline), preserving existing change tracking.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `ttl` or the resulting timestamp is outside the
+    /// supported range. Existing expiry and change tracking are preserved on
+    /// error.
+    pub fn try_expire_in_if_remaining_below(
+        &mut self,
+        ttl: std::time::Duration,
+        threshold: std::time::Duration,
+    ) -> crate::Result<bool> {
+        let now = Timestamp::now();
+        let ttl_signed = jiff::SignedDuration::try_from(ttl)?;
+        let new_expiry = now.checked_add(ttl_signed).map_err(|_| {
+            crate::SessionError::invalid_input("session expiry exceeds the supported date range")
+        })?;
+        if let Some(current_expiry) = self.expiry() {
+            let remaining = current_expiry.duration_since(now);
+            let should_renew = match jiff::SignedDuration::try_from(threshold) {
+                Ok(threshold_signed) => remaining < threshold_signed,
+                Err(_) => true,
+            };
+            if !should_renew || current_expiry == new_expiry {
+                return Ok(false);
+            }
+        }
+        self.set_expiry(new_expiry);
+        Ok(true)
     }
 
     /// Returns true when the expiry timestamp is in the past, and false
@@ -2254,5 +2395,157 @@ mod persistence_tests {
         );
         assert!(loaded.into_cookie_value().is_none());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn destroying_never_saved_session_skips_csprng_and_backend_delete() -> crate::Result {
+        use crate::SessionStore as _;
+
+        let before = IDENTITY_GENERATIONS.with(|c| c.get());
+
+        // 1. Brand-new untouched session: zero CSPRNG, requires_backend_delete() == false.
+        let mut untouched = Session::new();
+        let guard = untouched.begin_delete().await?;
+        assert!(!guard.requires_backend_delete());
+        assert!(untouched.is_destroyed());
+        drop(guard);
+        assert_eq!(
+            IDENTITY_GENERATIONS.with(|c| c.get()),
+            before,
+            "begin_delete on never-saved session must not invoke CSPRNG"
+        );
+
+        // 2. Locally mutated session that never started a save: still zero CSPRNG.
+        let mut mutated = Session::new();
+        mutated.insert("draft", 123_u32)?;
+        mutated.expire_in(std::time::Duration::from_secs(60));
+        let observer = mutated.clone();
+        let store = crate::MemoryStore::new();
+        store.destroy_session(mutated).await?;
+        assert!(observer.is_destroyed());
+        assert_eq!(
+            IDENTITY_GENERATIONS.with(|c| c.get()),
+            before,
+            "MemoryStore::destroy_session on never-saved session must not invoke CSPRNG"
+        );
+
+        // 3. Legacy/external callers invoking guard.id() lazily initialize and share the ID.
+        let mut legacy_caller = Session::new();
+        let guard = legacy_caller.begin_delete().await?;
+        assert!(!guard.requires_backend_delete());
+        assert_eq!(IDENTITY_GENERATIONS.with(|c| c.get()), before);
+        let lazy_id = guard.id().to_owned();
+        assert!(!lazy_id.is_empty());
+        assert_eq!(IDENTITY_GENERATIONS.with(|c| c.get()), before + 1);
+        drop(guard);
+        assert_eq!(legacy_caller.id(), lazy_id);
+        assert_eq!(IDENTITY_GENERATIONS.with(|c| c.get()), before + 1);
+
+        // 4. Once prepare_save() claims creation, begin_delete requires backend deletion.
+        let claimed = Session::new();
+        let mut claimed_delete = claimed.clone();
+        let save = claimed.prepare_save()?;
+        let claimed_id = save.session().id().to_owned();
+        drop(save);
+        let guard = claimed_delete.begin_delete().await?;
+        assert!(guard.requires_backend_delete());
+        assert_eq!(guard.id(), claimed_id);
+        Ok(())
+    }
+
+    #[test]
+    fn serialize_json_preserves_v0_8_0_header_and_deterministic_tail() -> crate::Result {
+        let mut unbound = Session::new();
+        unbound.insert(
+            "nested",
+            serde_json::json!({"a": [1, 2], "data": "tricky", "principal": "decoy"}),
+        )?;
+        let captured_unbound = unbound.serialize_json()?;
+        let id_json = serde_json::to_string(&unbound.id())?;
+        assert!(
+            captured_unbound
+                .json
+                .starts_with(&format!("{{\"id\":{id_json},\"expiry\":null,\"data\":{{")),
+            "unexpected wire prefix: {}",
+            captured_unbound.json
+        );
+        assert!(
+            captured_unbound.json.ends_with(r#"},"v":2}"#),
+            "unexpected unbound wire tail: {}",
+            captured_unbound.json
+        );
+        let decoded_unbound: Session = serde_json::from_str(&captured_unbound.json)?;
+        assert_eq!(decoded_unbound.id(), unbound.id());
+        assert_eq!(decoded_unbound.principal(), None);
+        assert_eq!(
+            decoded_unbound.get::<serde_json::Value>("nested"),
+            Some(serde_json::json!({"a": [1, 2], "data": "tricky", "principal": "decoy"}))
+        );
+
+        let tricky_principal =
+            "acct:\"alice\"\\admin\n\t\u{0000}🦀},\"v\":2,\"principal\":\"fake\"";
+        let mut bound = Session::new();
+        bound.set_principal(tricky_principal);
+        bound.expire_in(std::time::Duration::from_secs(120));
+        bound.insert("ok", true)?;
+        let captured_bound = bound.serialize_json()?;
+        let bound_id_json = serde_json::to_string(&bound.id())?;
+        let principal_json = serde_json::to_string(tricky_principal)?;
+        assert!(
+            captured_bound
+                .json
+                .starts_with(&format!("{{\"id\":{bound_id_json},\"expiry\":\"")),
+            "unexpected bound wire prefix: {}",
+            captured_bound.json
+        );
+        assert!(
+            captured_bound
+                .json
+                .ends_with(&format!(r#"}},"v":2,"principal":{principal_json}}}"#)),
+            "unexpected bound wire tail: {}",
+            captured_bound.json
+        );
+        let decoded_bound: Session = serde_json::from_str(&captured_bound.json)?;
+        assert_eq!(decoded_bound.id(), bound.id());
+        assert_eq!(decoded_bound.expiry(), bound.expiry());
+        assert_eq!(decoded_bound.principal().as_deref(), Some(tricky_principal));
+        assert_eq!(decoded_bound.get::<bool>("ok"), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_expiry_threshold_skips_unneeded_renewals_and_keeps_anonymous_unshared() {
+        let before = IDENTITY_GENERATIONS.with(|c| c.get());
+        let mut session = Session::new();
+        let ttl = std::time::Duration::from_secs(1800);
+        let threshold = std::time::Duration::from_secs(600);
+
+        // Initial assignment when expiry is None.
+        assert!(session.expire_in_if_remaining_below(ttl, threshold));
+        assert!(session.data_changed());
+        assert!(session.shared.get().is_none());
+        session.reset_data_changed();
+        let first_expiry = session.expiry().unwrap();
+
+        // Remaining (~1800s) >= threshold (600s): skipped, clean, unshared.
+        assert!(!session.expire_in_if_remaining_below(ttl, threshold));
+        assert_eq!(session.expiry(), Some(first_expiry));
+        assert!(!session.data_changed());
+        assert!(session.shared.get().is_none());
+        assert_eq!(IDENTITY_GENERATIONS.with(|c| c.get()), before);
+
+        // Remaining (300s) < threshold (600s): renewed and marked dirty.
+        let low_remaining = Timestamp::now() + jiff::SignedDuration::from_secs(300);
+        session.set_expiry(low_remaining);
+        session.reset_data_changed();
+        assert!(session.expire_in_if_remaining_below(ttl, threshold));
+        assert!(session.data_changed());
+        assert!(session.expiry().unwrap() > low_remaining);
+
+        // Duration::MAX threshold always renews without overflowing SignedDuration.
+        session.reset_data_changed();
+        let later_ttl = std::time::Duration::from_secs(3600);
+        assert!(session.expire_in_if_remaining_below(later_ttl, std::time::Duration::MAX));
+        assert!(session.data_changed());
     }
 }

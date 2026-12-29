@@ -69,6 +69,7 @@ pub struct EncryptedCookieStore {
     cipher: XChaCha20Poly1305,
     fallback_ciphers: Vec<XChaCha20Poly1305>,
     context_aad: Option<Arc<[u8]>>,
+    max_lifetime: Option<std::time::Duration>,
 }
 
 impl fmt::Debug for EncryptedCookieStore {
@@ -76,6 +77,7 @@ impl fmt::Debug for EncryptedCookieStore {
         f.debug_struct("EncryptedCookieStore")
             .field("fallback_key_count", &self.fallback_ciphers.len())
             .field("has_context", &self.context_aad.is_some())
+            .field("max_lifetime", &self.max_lifetime)
             .finish_non_exhaustive()
     }
 }
@@ -87,6 +89,7 @@ impl EncryptedCookieStore {
             cipher: Self::derive_cipher(key.as_ref())?,
             fallback_ciphers: Vec::new(),
             context_aad: None,
+            max_lifetime: None,
         })
     }
 
@@ -104,6 +107,19 @@ impl EncryptedCookieStore {
         self
     }
 
+    /// Enforce an upper bound on cookie session lifetime without altering the
+    /// `e1.` wire format.
+    ///
+    /// When configured:
+    /// - Encoding assigns or clamps the session's authenticated expiry to at most `now +
+    ///   max_lifetime` so permanent ciphertexts are never issued.
+    /// - Decoding rejects ciphertexts that lack an expiry timestamp or whose expiry exceeds `now +
+    ///   max_lifetime`, loading them as `None`.
+    pub fn with_max_lifetime(mut self, max_lifetime: std::time::Duration) -> Self {
+        self.max_lifetime = Some(max_lifetime);
+        self
+    }
+
     /// Accept cookies encrypted under an old key during key rotation without
     /// using it to encrypt newly stored cookies.
     pub fn with_fallback_key(mut self, key: impl AsRef<[u8]>) -> Result<Self> {
@@ -118,8 +134,12 @@ impl EncryptedCookieStore {
                 "cookie encryption keys require at least 32 bytes",
             ));
         }
-        let derived = blake3::derive_key(KDF_CONTEXT, bytes);
-        Ok(XChaCha20Poly1305::new((&derived).into()))
+        let mut derived_bytes = blake3::derive_key(KDF_CONTEXT, bytes);
+        let derived = crate::cookie_store::ZeroizeSlice(&mut derived_bytes);
+        let key: &[u8; 32] = (&*derived.0)
+            .try_into()
+            .expect("BLAKE3 derive_key outputs 32 bytes");
+        Ok(XChaCha20Poly1305::new(key.into()))
     }
 
     fn aad(&self) -> &[u8] {
@@ -135,9 +155,10 @@ impl ClientSessionCodec for EncryptedCookieStore {
         let Some(encoded) = cookie_value.strip_prefix(PREFIX) else {
             return Ok(None);
         };
-        let Ok(mut bytes) = BASE64_STANDARD.decode(encoded) else {
+        let Ok(decoded) = BASE64_STANDARD.decode(encoded) else {
             return Ok(None);
         };
+        let mut bytes = crate::cookie_store::ZeroizeVec(decoded);
         if bytes.len() < HEADER_LEN {
             return Ok(None);
         }
@@ -161,13 +182,13 @@ impl ClientSessionCodec for EncryptedCookieStore {
             }
             &*ciphertext
         } else {
-            let mut candidate = Vec::new();
+            let mut candidate = crate::cookie_store::ZeroizeVec(Vec::new());
             let mut decrypted = false;
             for cipher in std::iter::once(&self.cipher).chain(&self.fallback_ciphers) {
-                candidate.clear();
-                candidate.extend_from_slice(ciphertext);
+                candidate.0.clear();
+                candidate.0.extend_from_slice(ciphertext);
                 if cipher
-                    .decrypt_inout_detached(&nonce, aad, candidate.as_mut_slice().into(), &tag)
+                    .decrypt_inout_detached(&nonce, aad, candidate.0.as_mut_slice().into(), &tag)
                     .is_ok()
                 {
                     ciphertext.copy_from_slice(&candidate);
@@ -184,26 +205,34 @@ impl ClientSessionCodec for EncryptedCookieStore {
         let Ok(session) = Session::decode_postcard_slice(plaintext) else {
             return Ok(None);
         };
-        Ok(session.validate())
+        drop(bytes);
+        Ok(crate::cookie_store::validate_stateless_session(
+            session,
+            self.max_lifetime,
+        ))
     }
 
     fn encode_session(&self, session: Session) -> Result<Option<String>> {
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
-        let mut buffer = [0u8; MAX_BINARY_LEN];
+        let max_deadline = crate::cookie_store::max_deadline_from(self.max_lifetime)?;
+        let mut raw_buffer = [0u8; MAX_BINARY_LEN];
+        let buffer = crate::cookie_store::ZeroizeSlice(&mut raw_buffer);
         let (payload_len, revision) = {
-            let (header_buf, payload_buf) = buffer.split_at_mut(HEADER_LEN);
-            let (payload, revision) = session.serialize_bounded(payload_buf).map_err(|error| {
-                if matches!(error, postcard::Error::SerializeBufferFull) {
-                    crate::SessionError::payload_too_large(
-                        MAX_VALUE_LEN,
-                        format!("encoded cookie session exceeds {MAX_VALUE_LEN} bytes"),
-                    )
-                } else {
-                    crate::SessionError::from(error)
-                }
-            })?;
+            let (header_buf, payload_buf) = buffer.0.split_at_mut(HEADER_LEN);
+            let (payload, revision) = session
+                .serialize_bounded_clamped(payload_buf, max_deadline)
+                .map_err(|error| {
+                    if matches!(error, postcard::Error::SerializeBufferFull) {
+                        crate::SessionError::payload_too_large(
+                            MAX_VALUE_LEN,
+                            format!("encoded cookie session exceeds {MAX_VALUE_LEN} bytes"),
+                        )
+                    } else {
+                        crate::SessionError::from(error)
+                    }
+                })?;
             let len = payload.len();
             let (nonce_buf, tag_buf) = header_buf.split_at_mut(NONCE_LEN);
             rand::rng().fill_bytes(nonce_buf);
@@ -220,7 +249,8 @@ impl ClientSessionCodec for EncryptedCookieStore {
         let binary_len = HEADER_LEN + payload_len;
         let mut cookie = String::with_capacity(PREFIX.len() + binary_len.div_ceil(3) * 4);
         cookie.push_str(PREFIX);
-        BASE64_STANDARD.encode_string(&buffer[..binary_len], &mut cookie);
+        BASE64_STANDARD.encode_string(&buffer.0[..binary_len], &mut cookie);
+        drop(buffer);
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
@@ -355,6 +385,72 @@ mod tests {
         assert!(EncryptedCookieStore::new([0; 31]).is_err());
         let secret_store = EncryptedCookieStore::new(b"top-secret-encryption-key-material-32b")?;
         assert!(!format!("{secret_store:?}").contains("secret"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_lifetime_clamps_unbounded_sessions_and_preserves_e1_wire_compatibility() -> Result
+    {
+        let unrestricted = EncryptedCookieStore::new(KEY)?.with_context("app");
+        let bounded = EncryptedCookieStore::new(KEY)?
+            .with_context("app")
+            .with_max_lifetime(Duration::from_secs(1800));
+
+        let permanent_cookie = unrestricted.store_session(Session::new()).await?.unwrap();
+        assert!(bounded.load_session(permanent_cookie).await?.is_none());
+
+        let mut too_long = Session::new();
+        too_long.expire_in(Duration::from_secs(7200));
+        let too_long_cookie = unrestricted.store_session(too_long).await?.unwrap();
+        assert!(bounded.load_session(too_long_cookie).await?.is_none());
+
+        let mut short = Session::new();
+        short.insert("secret", "within-window")?;
+        short.expire_in(Duration::from_secs(300));
+        let short_expiry = short.expiry();
+        let short_cookie = unrestricted.store_session(short).await?.unwrap();
+        let loaded_short = bounded.load_session(short_cookie).await?.unwrap();
+        assert_eq!(
+            loaded_short.get::<String>("secret").as_deref(),
+            Some("within-window")
+        );
+        assert_eq!(loaded_short.expiry(), short_expiry);
+
+        let mut unbounded_session = Session::new();
+        unbounded_session.insert("secret", "auto-clamped")?;
+        let observer = unbounded_session.clone();
+        let clamped_cookie = bounded.store_session(unbounded_session).await?.unwrap();
+        assert!(clamped_cookie.starts_with(PREFIX));
+        assert!(!observer.data_changed());
+        assert!(
+            observer
+                .expires_in()
+                .is_some_and(|ttl| ttl <= Duration::from_secs(1800))
+        );
+        let loaded_by_unrestricted = unrestricted
+            .load_session(clamped_cookie.clone())
+            .await?
+            .unwrap();
+        assert_eq!(loaded_by_unrestricted.expiry(), observer.expiry());
+        assert_eq!(
+            bounded
+                .load_session(clamped_cookie)
+                .await?
+                .unwrap()
+                .get::<String>("secret")
+                .as_deref(),
+            Some("auto-clamped")
+        );
+
+        let mut oversized = Session::new();
+        oversized.insert("huge", "X".repeat(MAX_VALUE_LEN))?;
+        let oversized_observer = oversized.clone();
+        assert!(bounded.store_session(oversized).await.is_err());
+        assert_eq!(oversized_observer.expiry(), None);
+        assert!(oversized_observer.data_changed());
+
+        let invalid_max = EncryptedCookieStore::new(KEY)?.with_max_lifetime(Duration::MAX);
+        assert!(invalid_max.store_session(Session::new()).await.is_err());
         Ok(())
     }
 }

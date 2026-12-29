@@ -48,14 +48,16 @@ impl Lifecycle {
         })
     }
 
-    pub(crate) async fn delete(&self) -> Result<SessionDeleteGuard> {
+    pub(crate) async fn delete(&self, shared: Arc<SessionShared>) -> Result<SessionDeleteGuard> {
         let state = self.lock_target().lock_arc().await;
         if state.uncertain {
             return Err(uncertain_write());
         }
         Ok(SessionDeleteGuard {
             _state: state,
-            id: String::new(),
+            shared,
+            target_id: OnceLock::new(),
+            requires_backend_delete: false,
         })
     }
 }
@@ -137,21 +139,46 @@ impl std::fmt::Debug for SessionWriteGuard {
 
 /// A same-lineage deletion guard held until backend deletion has completed.
 ///
-/// Obtain this with [`crate::Session::begin_delete`], delete [`Self::id`] in the
-/// backend, then drop this guard. Awaiting it waits for earlier guarded writes.
-/// Cancellation of a deletion does not permit future saves: destruction has
-/// already been marked. An uncertain earlier creation or rotation returns an
-/// error from `begin_delete` instead of returning this guard.
+/// Obtain this with [`crate::Session::begin_delete`]. Check
+/// [`Self::requires_backend_delete`] to skip redundant backend round-trips and
+/// random ID generation for fresh sessions that never initiated a save; when
+/// true, delete [`Self::id`] in the backend, then drop this guard. Awaiting
+/// `begin_delete` waits for earlier guarded writes. Cancellation of a deletion
+/// does not permit future saves: destruction has already been marked. An
+/// uncertain earlier creation or rotation returns an error from `begin_delete`
+/// instead of returning this guard.
 #[must_use = "keep the deletion guard alive until backend deletion completes"]
 pub struct SessionDeleteGuard {
     _state: MutexGuardArc<WriteState>,
-    pub(crate) id: String,
+    pub(crate) shared: Arc<SessionShared>,
+    target_id: OnceLock<String>,
+    requires_backend_delete: bool,
 }
 
 impl SessionDeleteGuard {
+    pub(crate) fn set_backend_target(&mut self, id: String) {
+        self.requires_backend_delete = true;
+        self.target_id = OnceLock::from(id);
+    }
+
+    /// Whether a persisted or in-flight backend record may exist for this session.
+    ///
+    /// Returns `false` only for a locally created session that was never loaded
+    /// from a store and never started a save, allowing server-side stores to
+    /// skip both random identity generation and a redundant backend delete.
+    /// Returns `true` for loaded sessions, saved sessions, and sessions whose
+    /// first save was already claimed.
+    pub fn requires_backend_delete(&self) -> bool {
+        self.requires_backend_delete
+    }
+
     /// The persisted record to delete, including an unsaved rotation's source.
+    ///
+    /// Prefer checking [`Self::requires_backend_delete`] before calling `id()`
+    /// so never-persisted sessions avoid generating a random session ID.
     pub fn id(&self) -> &str {
-        &self.id
+        self.target_id
+            .get_or_init(|| self.shared.current_id_owned())
     }
 }
 

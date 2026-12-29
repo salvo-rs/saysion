@@ -69,6 +69,7 @@ pub struct SignedCookieStore {
     signing_key: Hmac<Sha256>,
     fallback_keys: Vec<Hmac<Sha256>>,
     context: Option<Arc<[u8]>>,
+    max_lifetime: Option<std::time::Duration>,
 }
 
 impl fmt::Debug for SignedCookieStore {
@@ -76,6 +77,7 @@ impl fmt::Debug for SignedCookieStore {
         f.debug_struct("SignedCookieStore")
             .field("fallback_key_count", &self.fallback_keys.len())
             .field("has_context", &self.context.is_some())
+            .field("max_lifetime", &self.max_lifetime)
             .finish_non_exhaustive()
     }
 }
@@ -87,6 +89,7 @@ impl SignedCookieStore {
             signing_key: Self::key(key.as_ref())?,
             fallback_keys: Vec::new(),
             context: None,
+            max_lifetime: None,
         })
     }
 
@@ -96,6 +99,19 @@ impl SignedCookieStore {
     /// verify even when stores share the same signing key.
     pub fn with_context(mut self, context: impl AsRef<[u8]>) -> Self {
         self.context = Some(Arc::from(context.as_ref()));
+        self
+    }
+
+    /// Enforce an upper bound on cookie session lifetime without altering the
+    /// `s1.` wire format.
+    ///
+    /// When configured:
+    /// - Encoding assigns or clamps the session's authenticated expiry to at most `now +
+    ///   max_lifetime` so permanent cookies are never issued.
+    /// - Decoding rejects cookies that lack an expiry timestamp or whose expiry exceeds `now +
+    ///   max_lifetime`, loading them as `None`.
+    pub fn with_max_lifetime(mut self, max_lifetime: std::time::Duration) -> Self {
+        self.max_lifetime = Some(max_lifetime);
         self
     }
 
@@ -139,9 +155,10 @@ impl ClientSessionCodec for SignedCookieStore {
         let Some(encoded) = cookie_value.strip_prefix(PREFIX) else {
             return Ok(None);
         };
-        let Ok(bytes) = BASE64_STANDARD.decode(encoded) else {
+        let Ok(decoded) = BASE64_STANDARD.decode(encoded) else {
             return Ok(None);
         };
+        let bytes = crate::cookie_store::ZeroizeVec(decoded);
         let Some((tag, payload)) = bytes.split_at_checked(TAG_LEN) else {
             return Ok(None);
         };
@@ -155,20 +172,27 @@ impl ClientSessionCodec for SignedCookieStore {
         let Ok(session) = Session::decode_postcard_slice(payload) else {
             return Ok(None);
         };
-        Ok(session.validate())
+        drop(bytes);
+        Ok(crate::cookie_store::validate_stateless_session(
+            session,
+            self.max_lifetime,
+        ))
     }
 
     fn encode_session(&self, session: Session) -> Result<Option<String>> {
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
+        let max_deadline = crate::cookie_store::max_deadline_from(self.max_lifetime)?;
         // Bound serialization before allocating output. Tag and payload share
         // one stack buffer, and Base64 appends directly to the final String.
-        let mut buffer = [0; MAX_BINARY_LEN];
+        let mut raw_buffer = [0; MAX_BINARY_LEN];
+        let buffer = crate::cookie_store::ZeroizeSlice(&mut raw_buffer);
         let (payload_len, revision) = {
-            let (tag_buffer, payload_buffer) = buffer.split_at_mut(TAG_LEN);
-            let (payload, revision) =
-                session.serialize_bounded(payload_buffer).map_err(|error| {
+            let (tag_buffer, payload_buffer) = buffer.0.split_at_mut(TAG_LEN);
+            let (payload, revision) = session
+                .serialize_bounded_clamped(payload_buffer, max_deadline)
+                .map_err(|error| {
                     if matches!(error, postcard::Error::SerializeBufferFull) {
                         crate::SessionError::payload_too_large(
                             MAX_VALUE_LEN,
@@ -187,7 +211,8 @@ impl ClientSessionCodec for SignedCookieStore {
         let binary_len = TAG_LEN + payload_len;
         let mut cookie = String::with_capacity(PREFIX.len() + binary_len.div_ceil(3) * 4);
         cookie.push_str(PREFIX);
-        BASE64_STANDARD.encode_string(&buffer[..binary_len], &mut cookie);
+        BASE64_STANDARD.encode_string(&buffer.0[..binary_len], &mut cookie);
+        drop(buffer);
         if session.is_destroyed() {
             return Err(crate::SessionConflict.into());
         }
@@ -436,6 +461,78 @@ mod tests {
                 .await?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_lifetime_clamps_unbounded_sessions_and_preserves_s1_wire_compatibility() -> Result
+    {
+        use std::time::Duration;
+
+        let unrestricted = SignedCookieStore::new(KEY)?.with_context("app");
+        let bounded = SignedCookieStore::new(KEY)?
+            .with_context("app")
+            .with_max_lifetime(Duration::from_secs(1800));
+
+        // 1. Existing permanent and overly long cookies from an unrestricted store
+        // are rejected on load when max_lifetime is configured, while compliant
+        // existing s1. cookies load seamlessly.
+        let permanent_cookie = unrestricted.store_session(Session::new()).await?.unwrap();
+        assert!(bounded.load_session(permanent_cookie).await?.is_none());
+
+        let mut too_long = Session::new();
+        too_long.expire_in(Duration::from_secs(7200));
+        let too_long_cookie = unrestricted.store_session(too_long).await?.unwrap();
+        assert!(bounded.load_session(too_long_cookie).await?.is_none());
+
+        let mut short = Session::new();
+        short.insert("uid", 7_u64)?;
+        short.expire_in(Duration::from_secs(300));
+        let short_expiry = short.expiry();
+        let short_cookie = unrestricted.store_session(short).await?.unwrap();
+        let loaded_short = bounded.load_session(short_cookie).await?.unwrap();
+        assert_eq!(loaded_short.get::<u64>("uid"), Some(7));
+        assert_eq!(loaded_short.expiry(), short_expiry);
+
+        // 2. Encoding a session without expiry (or with expiry > max_lifetime)
+        // clamps its authenticated expiry and preserves standard s1. wire format.
+        let mut unbounded_session = Session::new();
+        unbounded_session.insert("uid", 99_u64)?;
+        let observer = unbounded_session.clone();
+        let clamped_cookie = bounded.store_session(unbounded_session).await?.unwrap();
+        assert!(clamped_cookie.starts_with(PREFIX));
+        assert!(!observer.data_changed());
+        assert!(
+            observer
+                .expires_in()
+                .is_some_and(|ttl| ttl <= Duration::from_secs(1800))
+        );
+        // Forward-compatible with unrestricted SignedCookieStore as well.
+        let loaded_by_unrestricted = unrestricted
+            .load_session(clamped_cookie.clone())
+            .await?
+            .unwrap();
+        assert_eq!(loaded_by_unrestricted.expiry(), observer.expiry());
+        assert_eq!(
+            bounded
+                .load_session(clamped_cookie)
+                .await?
+                .unwrap()
+                .get::<u64>("uid"),
+            Some(99)
+        );
+
+        // 3. Oversized failed encode leaves live session expiry untouched.
+        let mut oversized = Session::new();
+        oversized.insert("huge", "X".repeat(MAX_VALUE_LEN))?;
+        let oversized_observer = oversized.clone();
+        assert!(bounded.store_session(oversized).await.is_err());
+        assert_eq!(oversized_observer.expiry(), None);
+        assert!(oversized_observer.data_changed());
+
+        // 4. Out-of-range max_lifetime fails cleanly without panicking.
+        let invalid_max = SignedCookieStore::new(KEY)?.with_max_lifetime(Duration::MAX);
+        assert!(invalid_max.store_session(Session::new()).await.is_err());
         Ok(())
     }
 }

@@ -14,7 +14,7 @@ const SCAN_BATCH_SIZE: usize = 256;
 // timed sessions. Redis drops an empty sorted set automatically. The sentinel
 // below is PERMANENT_PRINCIPAL_SCORE, the largest exact integer score we use.
 macro_rules! with_principal_removal {
-    ($body:literal) => {
+    ($body:expr) => {
         concat!(
             "\
 local function remove_members(key, ...)
@@ -32,7 +32,73 @@ end
     };
 }
 
-const ROTATE_LUA: &str = with_principal_removal!(
+macro_rules! with_record_helpers {
+    ($body:literal) => {
+        with_principal_removal!(concat!(
+            "\
+local function extract_principal(raw)
+    local len = #raw
+    if len >= 39 and string.sub(raw, 1, 7) == '{\"id\":\"' then
+        if string.sub(raw, -8) == '},\"v\":2}' then
+            return true, nil
+        end
+        if len >= 52 and string.sub(raw, -2) == '\"}' then
+            local pos = len - 2
+            local has_escape = false
+            local valid_chars = true
+            local open_quote = nil
+            while pos >= 28 do
+                local b = string.byte(raw, pos)
+                if b == 34 then
+                    local slashes = 0
+                    local s = pos - 1
+                    while s >= 1 and string.byte(raw, s) == 92 do
+                        slashes = slashes + 1
+                        s = s - 1
+                    end
+                    if slashes % 2 == 0 then
+                        open_quote = pos
+                        break
+                    end
+                    has_escape = true
+                    pos = s
+                else
+                    if b == 92 then
+                        has_escape = true
+                    elseif b < 32 then
+                        valid_chars = false
+                        break
+                    end
+                    pos = pos - 1
+                end
+            end
+            if valid_chars and open_quote and string.sub(raw, open_quote - 20, open_quote - 1) == '},\"v\":2,\"principal\":' then
+                if not has_escape then
+                    return true, string.sub(raw, open_quote + 1, len - 2)
+                end
+                local ok, arr = pcall(cjson.decode, '[' .. string.sub(raw, open_quote, len - 1) .. ']')
+                if ok and type(arr) == 'table' and type(arr[1]) == 'string' then
+                    return true, arr[1]
+                end
+            end
+        end
+    end
+    local ok, parsed = pcall(cjson.decode, raw)
+    if not ok or type(parsed) ~= 'table' then
+        return false, nil
+    end
+    if type(parsed.principal) == 'string' then
+        return true, parsed.principal
+    end
+    return true, nil
+end
+",
+            $body
+        ))
+    };
+}
+
+const ROTATE_LUA: &str = with_record_helpers!(
     "\
 local old_raw = redis.call('GET', KEYS[1])
 if not old_raw or redis.call('EXISTS', KEYS[2]) == 1 then
@@ -45,9 +111,9 @@ elseif ttl == 0 then
     redis.call('SET', KEYS[2], ARGV[1])
 end
 redis.call('DEL', KEYS[1])
-local ok, parsed = pcall(cjson.decode, old_raw)
-if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
-    remove_members(ARGV[8] .. parsed.principal, ARGV[3])
+local ok, old_principal = extract_principal(old_raw)
+if ok and old_principal ~= nil then
+    remove_members(ARGV[8] .. old_principal, ARGV[3])
 end
 if ttl >= 0 and KEYS[3] ~= '' and ARGV[4] ~= '' then
     local score = tonumber(ARGV[5])
@@ -67,20 +133,20 @@ if ttl >= 0 and KEYS[3] ~= '' and ARGV[4] ~= '' then
 end
 return 1"
 );
-const ROTATE_SHA1: &str = "49b783b2c83fea1050eac1407ac8a6e4b332723f";
-const TOUCH_LUA: &str = with_principal_removal!(
+const ROTATE_SHA1: &str = "124d600b0ebb335373f5afabf01283b8186db002";
+const TOUCH_LUA: &str = with_record_helpers!(
     "\
 local raw = redis.call('GET', KEYS[1])
 if not raw then
     return 0
 end
-local ok, parsed = pcall(cjson.decode, raw)
-if not ok or type(parsed) ~= 'table' then
+local ok, principal = extract_principal(raw)
+if not ok then
     return -1
 end
 local pkey = ''
-if type(parsed.principal) == 'string' then
-    pkey = ARGV[8] .. parsed.principal
+if principal ~= nil then
+    pkey = ARGV[8] .. principal
 end
 local ttl = tonumber(ARGV[3])
 if ttl < 0 then
@@ -97,6 +163,16 @@ end
 local data_pos = string.find(raw, ',\"data\":', #prefix + 1, true)
 if not data_pos then
     return -1
+end
+local old_exp = string.sub(raw, #prefix + 1, data_pos - 1)
+if old_exp ~= 'null' then
+    if #old_exp < 2 or string.byte(old_exp, 1) ~= 34 or string.byte(old_exp, -1) ~= 34 then
+        return -1
+    end
+    local inner_exp = string.sub(old_exp, 2, -2)
+    if string.find(inner_exp, '\"', 1, true) or string.find(inner_exp, '\\\\', 1, true) then
+        return -1
+    end
 end
 local updated = ARGV[2] .. string.sub(raw, data_pos)
 if ttl > 0 then
@@ -122,7 +198,7 @@ if pkey ~= '' and ARGV[4] ~= '' then
 end
 return 1"
 );
-const TOUCH_SHA1: &str = "0f97f58ff744d7aca4df9c9d53f2dabac7491e67";
+const TOUCH_SHA1: &str = "1baba367398f9052d218bcf0084468f619e9d338";
 
 fn is_no_script_error(error: &redis::RedisError) -> bool {
     error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
@@ -234,7 +310,7 @@ const PERMANENT_PRINCIPAL_SCORE: i64 = 9_007_199_254_740_991;
 // Atomically store/update/delete a non-rotating session key while deriving any
 // previous principal binding directly from the stored Redis record so stale
 // concurrent snapshots never leave orphaned ZSET entries.
-const STORE_LUA: &str = with_principal_removal!(
+const STORE_LUA: &str = with_record_helpers!(
     "\
 local ttl = tonumber(ARGV[2])
 local old_raw = nil
@@ -248,9 +324,9 @@ elseif redis.call('EXISTS', KEYS[1]) == 1 then
 end
 local old_pkey = ''
 if old_raw then
-    local ok, parsed = pcall(cjson.decode, old_raw)
-    if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
-        old_pkey = ARGV[8] .. parsed.principal
+    local ok, old_principal = extract_principal(old_raw)
+    if ok and old_principal ~= nil then
+        old_pkey = ARGV[8] .. old_principal
     end
 end
 if ttl < 0 then
@@ -288,24 +364,24 @@ if KEYS[2] ~= '' and ARGV[4] ~= '' then
 end
 return 1"
 );
-const STORE_SHA1: &str = "2e43706d8cc2dbba3764dd3f7a1694b59a369022";
+const STORE_SHA1: &str = "8edfc39ecc1304c3ed1c290eb6db069055004531";
 
 // Atomically delete a session key and remove its ID from whatever principal
 // ZSET is recorded inside the stored session JSON.
-const DESTROY_LUA: &str = with_principal_removal!(
+const DESTROY_LUA: &str = with_record_helpers!(
     "\
 local raw = redis.call('GET', KEYS[1])
 if not raw then
     return 0
 end
 redis.call('DEL', KEYS[1])
-local ok, parsed = pcall(cjson.decode, raw)
-if ok and type(parsed) == 'table' and type(parsed.principal) == 'string' then
-    remove_members(ARGV[2] .. parsed.principal, ARGV[1])
+local ok, principal = extract_principal(raw)
+if ok and principal ~= nil then
+    remove_members(ARGV[2] .. principal, ARGV[1])
 end
 return 1"
 );
-const DESTROY_SHA1: &str = "a51e1d7611d1a742688c00fded0186880e0b2c9c";
+const DESTROY_SHA1: &str = "f5308b80124ba3ea8b2eb108e38efeaed40dc147";
 
 // Capture the eligible IDs once. Reading the live ZSET again after each
 // batch could revoke newly created sessions and chase additions forever.
@@ -853,6 +929,9 @@ impl RedisStore {
 
     async fn destroy_inner(&self, mut session: Session) -> Result {
         let deletion = session.begin_delete().await?;
+        if !deletion.requires_backend_delete() {
+            return Ok(());
+        }
         let mut conn = self.conn.clone();
         let _ = eval_destroy(
             &mut conn,
@@ -904,6 +983,76 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    fn sha1_hex(data: &[u8]) -> String {
+        let mut h0: u32 = 0x6745_2301;
+        let mut h1: u32 = 0xEFCD_AB89;
+        let mut h2: u32 = 0x98BA_DCFE;
+        let mut h3: u32 = 0x1032_5476;
+        let mut h4: u32 = 0xC3D2_E1F0;
+        let bit_len = (data.len() as u64) * 8;
+        let mut padded = data.to_vec();
+        padded.push(0x80);
+        while (padded.len() % 64) != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in padded.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for (i, word) in chunk.chunks_exact(4).enumerate() {
+                w[i] = u32::from_be_bytes(word.try_into().unwrap());
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+            for (i, &word) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(word);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h0 = h0.wrapping_add(a);
+            h1 = h1.wrapping_add(b);
+            h2 = h2.wrapping_add(c);
+            h3 = h3.wrapping_add(d);
+            h4 = h4.wrapping_add(e);
+        }
+        format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+    }
+
+    #[test]
+    fn offline_redis_script_sha1_digests_match_embedded_lua() {
+        // Sanity-check RFC 3174 test vector first.
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        let actuals: Vec<(&str, String, &str)> = [
+            ("ROTATE", ROTATE_LUA, ROTATE_SHA1),
+            ("TOUCH", TOUCH_LUA, TOUCH_SHA1),
+            ("STORE", STORE_LUA, STORE_SHA1),
+            ("DESTROY", DESTROY_LUA, DESTROY_SHA1),
+        ]
+        .into_iter()
+        .map(|(name, script, expected)| (name, sha1_hex(script.as_bytes()), expected))
+        .collect();
+        for (name, actual, expected) in &actuals {
+            if actual != expected {
+                panic!("SHA1 digests: {actuals:?} (mismatch on {name})");
+            }
+        }
+    }
 
     #[test]
     fn principal_index_expires_strictly_after_the_session_deadline() {
@@ -1061,6 +1210,135 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn real_redis_v0_8_0_rolling_upgrade_and_adversarial_decoys() -> Result {
+        const V0_8_0_TOUCH_LUA: &str = with_principal_removal!(
+            "\
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return 0
+end
+local ok, parsed = pcall(cjson.decode, raw)
+if not ok or type(parsed) ~= 'table' then
+    return -1
+end
+local pkey = ''
+if type(parsed.principal) == 'string' then
+    pkey = ARGV[8] .. parsed.principal
+end
+local ttl = tonumber(ARGV[3])
+if ttl < 0 then
+    redis.call('DEL', KEYS[1])
+    if pkey ~= '' and ARGV[4] ~= '' then
+        remove_members(pkey, ARGV[4])
+    end
+    return 1
+end
+local prefix = ARGV[1]
+if string.sub(raw, 1, #prefix) ~= prefix then
+    return -1
+end
+local data_pos = string.find(raw, ',\"data\":', #prefix + 1, true)
+if not data_pos then
+    return -1
+end
+local updated = ARGV[2] .. string.sub(raw, data_pos)
+if ttl > 0 then
+    redis.call('SET', KEYS[1], updated, 'PX', ttl)
+else
+    redis.call('SET', KEYS[1], updated)
+end
+if pkey ~= '' and ARGV[4] ~= '' then
+    local score = tonumber(ARGV[5])
+    local now_ms = tonumber(ARGV[6])
+    local perm_score = tonumber(ARGV[7])
+    redis.call('ZADD', pkey, score, ARGV[4])
+    redis.call('ZREMRANGEBYSCORE', pkey, '-inf', now_ms)
+    local top = redis.call('ZRANGE', pkey, -1, -1, 'WITHSCORES')
+    if #top == 2 then
+        local max_score = tonumber(top[2])
+        if max_score >= perm_score then
+            redis.call('PERSIST', pkey)
+        else
+            redis.call('PEXPIREAT', pkey, max_score)
+        end
+    end
+end
+return 1"
+        );
+        assert_eq!(
+            sha1_hex(V0_8_0_TOUCH_LUA.as_bytes()),
+            "0f97f58ff744d7aca4df9c9d53f2dabac7491e67"
+        );
+
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let store = RedisStore::from_url(&url)
+            .await?
+            .with_prefix(format!("saysion-rolling/{:016x}/", rand::random::<u64>()));
+        let mut conn = store.conn.clone();
+
+        for maybe_principal in [
+            None,
+            Some("alice"),
+            Some("a\"b\\c},\"v\":2,\"principal\":\"d\n\t\u{0007}🦀\\\\"),
+        ] {
+            let mut s = Session::new();
+            if let Some(p) = maybe_principal {
+                s.set_principal(p);
+            }
+            s.insert("principal", "decoy")?;
+            s.insert("evil", "},\"v\":2,\"principal\":\"mallory\"")?;
+            s.expire_in(Duration::from_secs(60));
+            let id = s.id();
+            let cookie = store.store_session(s).await?.unwrap();
+
+            // Old v0.8.0 node executes literal V0_8_0_TOUCH_LUA in Redis Lua 5.1 VM.
+            let old_exp = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300);
+            let id_json = serde_json::to_string(&id)?;
+            let exp_json = serde_json::to_string(&Some(old_exp))?;
+            let expected_prefix = format!("{{\"id\":{id_json},\"expiry\":");
+            let new_prefix = format!("{expected_prefix}{exp_json}");
+            let v080_rc: i64 = redis::cmd("EVAL")
+                .arg(V0_8_0_TOUCH_LUA)
+                .arg(1)
+                .arg(store.key(&id))
+                .arg(&expected_prefix)
+                .arg(&new_prefix)
+                .arg(300_000_i64)
+                .arg(&id)
+                .arg(principal_score(Some(old_exp)))
+                .arg(now_unix_millis())
+                .arg(PERMANENT_PRINCIPAL_SCORE)
+                .arg(store.principal_prefix())
+                .query_async(&mut conn)
+                .await?;
+            assert_eq!(v080_rc, 1);
+
+            // Current node loads, touches, rotates, and revokes cleanly.
+            let mut loaded = store.load_session(cookie).await?.unwrap();
+            assert_eq!(loaded.expiry(), Some(old_exp));
+            assert_eq!(loaded.principal().as_deref(), maybe_principal);
+            let new_exp = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(600);
+            loaded.set_expiry(new_exp);
+            store.touch_session(loaded.clone()).await?;
+
+            loaded.regenerate();
+            let rotated_cookie = store.store_session(loaded).await?.unwrap();
+            assert_eq!(store.destroy_principal("decoy").await?, 0);
+            assert_eq!(store.destroy_principal("mallory").await?, 0);
+            if let Some(p) = maybe_principal {
+                assert_eq!(store.destroy_principal(p).await?, 1);
+            } else {
+                let reloaded = store.load_session(rotated_cookie.clone()).await?.unwrap();
+                store.destroy_session(reloaded).await?;
+            }
+            assert!(store.load_session(rotated_cookie).await?.is_none());
+        }
+        store.clear_store().await?;
+        Ok(())
+    }
+
     #[test]
     fn redis_ttl_rounds_up_to_milliseconds() {
         assert_eq!(ttl_millis(Duration::ZERO).unwrap(), 1);
@@ -1086,14 +1364,15 @@ mod tests {
         use tokio::task::JoinHandle;
 
         use super::{
-            DESTROY_LUA, DESTROY_SHA1, ROTATE_LUA, ROTATE_SHA1, STORE_LUA, STORE_SHA1, TOUCH_LUA,
-            TOUCH_SHA1,
+            DESTROY_LUA, DESTROY_SHA1, PRINCIPAL_DESTROY_LUA, PRINCIPAL_SNAPSHOT_LUA, ROTATE_LUA,
+            ROTATE_SHA1, STORE_LUA, STORE_SHA1, TOUCH_LUA, TOUCH_SHA1,
         };
         use crate::{RedisStore, Session, SessionConflict, SessionStore};
 
         #[derive(Default)]
         struct MockState {
             kv: HashMap<Vec<u8>, Vec<u8>>,
+            zsets: HashMap<Vec<u8>, HashMap<Vec<u8>, i64>>,
             rotate_cached: bool,
             touch_cached: bool,
             store_cached: bool,
@@ -1103,6 +1382,10 @@ mod tests {
             touch_evalsha_calls: usize,
             touch_eval_calls: usize,
             del_calls: usize,
+            fast_tail_extractions: usize,
+            fast_escaped_principal_decodes: usize,
+            legacy_full_decodes: usize,
+            simulate_v0_8_0_touch: bool,
         }
 
         struct MockRedis {
@@ -1137,31 +1420,176 @@ mod tests {
             Ok(args)
         }
 
+        fn extract_principal_mirror(
+            state: &mut MockState,
+            raw: &[u8],
+        ) -> Result<Option<String>, ()> {
+            let len = raw.len();
+            if len >= 39 && raw.starts_with(b"{\"id\":\"") {
+                if raw.ends_with(b"},\"v\":2}") {
+                    state.fast_tail_extractions += 1;
+                    return Ok(None);
+                }
+                if len >= 52 && raw.ends_with(b"\"}") {
+                    let mut pos = len - 3;
+                    let mut has_escape = false;
+                    let mut valid_chars = true;
+                    let mut open_quote = None;
+                    while pos >= 27 {
+                        let b = raw[pos];
+                        if b == b'"' {
+                            let mut slashes = 0usize;
+                            let mut s = pos;
+                            while s > 0 && raw[s - 1] == b'\\' {
+                                slashes += 1;
+                                s -= 1;
+                            }
+                            if slashes.is_multiple_of(2) {
+                                open_quote = Some(pos);
+                                break;
+                            }
+                            has_escape = true;
+                            if s == 0 {
+                                break;
+                            }
+                            pos = s - 1;
+                        } else {
+                            if b == b'\\' {
+                                has_escape = true;
+                            } else if b < 0x20 {
+                                valid_chars = false;
+                                break;
+                            }
+                            pos -= 1;
+                        }
+                    }
+                    if valid_chars
+                        && let Some(q) = open_quote
+                        && raw.get(q - 20..q) == Some(b"},\"v\":2,\"principal\":")
+                    {
+                        if !has_escape {
+                            if let Ok(s) = std::str::from_utf8(&raw[q + 1..len - 2]) {
+                                state.fast_tail_extractions += 1;
+                                return Ok(Some(s.to_owned()));
+                            }
+                        } else {
+                            let mut arr_json = Vec::with_capacity(len - 1 - q + 2);
+                            arr_json.push(b'[');
+                            arr_json.extend_from_slice(&raw[q..len - 1]);
+                            arr_json.push(b']');
+                            if let Ok([decoded]) = serde_json::from_slice::<[String; 1]>(&arr_json)
+                            {
+                                state.fast_tail_extractions += 1;
+                                state.fast_escaped_principal_decodes += 1;
+                                return Ok(Some(decoded));
+                            }
+                        }
+                    }
+                }
+            }
+            state.legacy_full_decodes += 1;
+            let parsed: serde_json::Value = serde_json::from_slice(raw).map_err(|_| ())?;
+            let Some(obj) = parsed.as_object() else {
+                return Err(());
+            };
+            let principal = obj
+                .get("principal")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Ok(principal)
+        }
+
+        fn zset_add_and_prune(
+            state: &mut MockState,
+            pkey: &[u8],
+            member: &[u8],
+            score: i64,
+            now_ms: i64,
+        ) {
+            if pkey.is_empty() || member.is_empty() {
+                return;
+            }
+            let zset = state.zsets.entry(pkey.to_vec()).or_default();
+            zset.insert(member.to_vec(), score);
+            zset.retain(|_, &mut s| s > now_ms);
+            if zset.is_empty() {
+                state.zsets.remove(pkey);
+            }
+        }
+
+        fn zset_remove(state: &mut MockState, pkey: &[u8], member: &[u8]) {
+            if let Some(zset) = state.zsets.get_mut(pkey) {
+                zset.remove(member);
+                if zset.is_empty() {
+                    state.zsets.remove(pkey);
+                }
+            }
+        }
+
         fn exec_rotate(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
             let old_key = &args[3];
             let new_key = &args[4];
+            let new_pkey = &args[5];
             let payload = &args[6];
             let ttl: i64 = std::str::from_utf8(&args[7]).unwrap().parse().unwrap();
-            if !state.kv.contains_key(old_key) || state.kv.contains_key(new_key) {
+            let old_id = &args[8];
+            let new_id = &args[9];
+            let score: i64 = std::str::from_utf8(&args[10]).unwrap().parse().unwrap();
+            let now_ms: i64 = std::str::from_utf8(&args[11]).unwrap().parse().unwrap();
+            let principal_prefix = &args[13];
+            let Some(old_raw) = state.kv.get(old_key).cloned() else {
+                return b":0\r\n";
+            };
+            if state.kv.contains_key(new_key) {
                 return b":0\r\n";
             }
             if ttl >= 0 {
                 state.kv.insert(new_key.clone(), payload.clone());
             }
             state.kv.remove(old_key);
+            if let Ok(Some(old_principal)) = extract_principal_mirror(state, &old_raw) {
+                let mut old_pkey = principal_prefix.clone();
+                old_pkey.extend_from_slice(old_principal.as_bytes());
+                zset_remove(state, &old_pkey, old_id);
+            }
+            if ttl >= 0 {
+                zset_add_and_prune(state, new_pkey, new_id, score, now_ms);
+            }
             b":1\r\n"
         }
 
-        fn exec_touch(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
+        // Exact mirror of saysion v0.8.0's TOUCH_LUA for bidirectional rolling-upgrade testing.
+        fn exec_touch_v0_8_0(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
             let key = &args[3];
             let expected_prefix = &args[4];
             let new_prefix = &args[5];
             let ttl: i64 = std::str::from_utf8(&args[6]).unwrap().parse().unwrap();
-            let Some(raw) = state.kv.get(key) else {
+            let id = &args[7];
+            let score: i64 = std::str::from_utf8(&args[8]).unwrap().parse().unwrap();
+            let now_ms: i64 = std::str::from_utf8(&args[9]).unwrap().parse().unwrap();
+            let principal_prefix = &args[11];
+            let Some(raw) = state.kv.get(key).cloned() else {
                 return b":0\r\n";
             };
+            let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+                return b":-1\r\n";
+            };
+            let Some(obj) = parsed.as_object() else {
+                return b":-1\r\n";
+            };
+            let pkey = obj
+                .get("principal")
+                .and_then(serde_json::Value::as_str)
+                .map(|p| {
+                    let mut k = principal_prefix.clone();
+                    k.extend_from_slice(p.as_bytes());
+                    k
+                });
             if ttl < 0 {
                 state.kv.remove(key);
+                if let Some(pkey) = &pkey {
+                    zset_remove(state, pkey, id);
+                }
                 return b":1\r\n";
             }
             if !raw.starts_with(expected_prefix) {
@@ -1178,38 +1606,178 @@ mod tests {
             updated.extend_from_slice(new_prefix);
             updated.extend_from_slice(&tail[rel_pos..]);
             state.kv.insert(key.clone(), updated);
+            if let Some(pkey) = &pkey {
+                zset_add_and_prune(state, pkey, id, score, now_ms);
+            }
+            b":1\r\n"
+        }
+
+        fn exec_touch(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
+            if state.simulate_v0_8_0_touch {
+                return exec_touch_v0_8_0(state, args);
+            }
+            let key = &args[3];
+            let expected_prefix = &args[4];
+            let new_prefix = &args[5];
+            let ttl: i64 = std::str::from_utf8(&args[6]).unwrap().parse().unwrap();
+            let id = &args[7];
+            let score: i64 = std::str::from_utf8(&args[8]).unwrap().parse().unwrap();
+            let now_ms: i64 = std::str::from_utf8(&args[9]).unwrap().parse().unwrap();
+            let principal_prefix = &args[11];
+            let Some(raw) = state.kv.get(key).cloned() else {
+                return b":0\r\n";
+            };
+            let Ok(principal) = extract_principal_mirror(state, &raw) else {
+                return b":-1\r\n";
+            };
+            let pkey = principal.map(|p| {
+                let mut k = principal_prefix.clone();
+                k.extend_from_slice(p.as_bytes());
+                k
+            });
+            if ttl < 0 {
+                state.kv.remove(key);
+                if let Some(pkey) = &pkey {
+                    zset_remove(state, pkey, id);
+                }
+                return b":1\r\n";
+            }
+            if !raw.starts_with(expected_prefix) {
+                return b":-1\r\n";
+            }
+            let tail = &raw[expected_prefix.len()..];
+            let Some(rel_pos) = tail
+                .windows(b",\"data\":".len())
+                .position(|w| w == b",\"data\":")
+            else {
+                return b":-1\r\n";
+            };
+            let old_exp = &tail[..rel_pos];
+            if old_exp != b"null" {
+                if old_exp.len() < 2
+                    || old_exp.first() != Some(&b'"')
+                    || old_exp.last() != Some(&b'"')
+                {
+                    return b":-1\r\n";
+                }
+                let inner_exp = &old_exp[1..old_exp.len() - 1];
+                if inner_exp.contains(&b'"') || inner_exp.contains(&b'\\') {
+                    return b":-1\r\n";
+                }
+            }
+            let mut updated = Vec::with_capacity(new_prefix.len() + tail.len() - rel_pos);
+            updated.extend_from_slice(new_prefix);
+            updated.extend_from_slice(&tail[rel_pos..]);
+            state.kv.insert(key.clone(), updated);
+            if let Some(pkey) = &pkey {
+                zset_add_and_prune(state, pkey, id, score, now_ms);
+            }
             b":1\r\n"
         }
 
         fn exec_store(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
             let key = &args[3];
+            let new_pkey = &args[4];
             let payload = &args[5];
             let ttl: i64 = std::str::from_utf8(&args[6]).unwrap().parse().unwrap();
             let mode = std::str::from_utf8(&args[7]).unwrap();
-            if mode == "XX" {
-                if !state.kv.contains_key(key) {
+            let id = &args[8];
+            let score: i64 = std::str::from_utf8(&args[9]).unwrap().parse().unwrap();
+            let now_ms: i64 = std::str::from_utf8(&args[10]).unwrap().parse().unwrap();
+            let principal_prefix = &args[12];
+            let old_raw = if mode == "XX" {
+                let Some(existing) = state.kv.get(key).cloned() else {
+                    return b":0\r\n";
+                };
+                Some(existing)
+            } else {
+                if state.kv.contains_key(key) {
                     return b":0\r\n";
                 }
-            } else if state.kv.contains_key(key) {
-                return b":0\r\n";
-            }
+                None
+            };
+            let old_pkey = old_raw
+                .as_deref()
+                .and_then(|raw| extract_principal_mirror(state, raw).ok())
+                .flatten()
+                .map(|p| {
+                    let mut k = principal_prefix.clone();
+                    k.extend_from_slice(p.as_bytes());
+                    k
+                });
             if ttl < 0 {
                 if mode == "XX" {
                     state.kv.remove(key);
+                    if let Some(old_pkey) = &old_pkey {
+                        zset_remove(state, old_pkey, id);
+                    }
                 }
                 return b":1\r\n";
             }
             state.kv.insert(key.clone(), payload.clone());
+            if let Some(old_pkey) = &old_pkey
+                && old_pkey.as_slice() != new_pkey.as_slice()
+            {
+                zset_remove(state, old_pkey, id);
+            }
+            zset_add_and_prune(state, new_pkey, id, score, now_ms);
             b":1\r\n"
         }
 
         fn exec_destroy(state: &mut MockState, args: &[Vec<u8>]) -> &'static [u8] {
             let key = &args[3];
-            if state.kv.remove(key).is_some() {
-                b":1\r\n"
-            } else {
-                b":0\r\n"
+            let id = &args[4];
+            let principal_prefix = &args[5];
+            let Some(raw) = state.kv.remove(key) else {
+                return b":0\r\n";
+            };
+            if let Ok(Some(principal)) = extract_principal_mirror(state, &raw) {
+                let mut pkey = principal_prefix.clone();
+                pkey.extend_from_slice(principal.as_bytes());
+                zset_remove(state, &pkey, id);
             }
+            b":1\r\n"
+        }
+
+        fn exec_principal_snapshot(state: &mut MockState, args: &[Vec<u8>]) -> Vec<u8> {
+            let pkey = &args[3];
+            let now_ms: i64 = std::str::from_utf8(&args[4]).unwrap().parse().unwrap();
+            let mut members = Vec::new();
+            if let Some(zset) = state.zsets.get_mut(pkey) {
+                zset.retain(|_, &mut s| s > now_ms);
+                members.extend(zset.keys().cloned());
+                if zset.is_empty() {
+                    state.zsets.remove(pkey);
+                }
+            }
+            let mut resp = format!("*{}\r\n", members.len()).into_bytes();
+            for m in members {
+                resp.extend_from_slice(format!("${}\r\n", m.len()).as_bytes());
+                resp.extend_from_slice(&m);
+                resp.extend_from_slice(b"\r\n");
+            }
+            resp
+        }
+
+        fn exec_principal_destroy(state: &mut MockState, args: &[Vec<u8>]) -> Vec<u8> {
+            let pkey = &args[3];
+            let prefix = &args[4];
+            let mut removed = 0usize;
+            for member in &args[5..] {
+                let indexed = state
+                    .zsets
+                    .get(pkey)
+                    .is_some_and(|zset| zset.contains_key(member));
+                if indexed {
+                    let mut skey = prefix.clone();
+                    skey.extend_from_slice(member);
+                    if state.kv.remove(&skey).is_some() {
+                        removed += 1;
+                    }
+                    zset_remove(state, pkey, member);
+                }
+            }
+            format!(":{removed}\r\n").into_bytes()
         }
 
         async fn spawn_mock_redis() -> std::io::Result<MockRedis> {
@@ -1316,6 +1884,10 @@ mod tests {
                                         } else if args[1] == DESTROY_LUA.as_bytes() {
                                             s.destroy_cached = true;
                                             exec_destroy(&mut s, &args).to_vec()
+                                        } else if args[1] == PRINCIPAL_SNAPSHOT_LUA.as_bytes() {
+                                            exec_principal_snapshot(&mut s, &args)
+                                        } else if args[1] == PRINCIPAL_DESTROY_LUA.as_bytes() {
+                                            exec_principal_destroy(&mut s, &args)
                                         } else {
                                             panic!("unexpected EVAL script");
                                         }
@@ -1477,6 +2049,291 @@ mod tests {
             stale_reader.expire_in(Duration::from_secs(900));
             let err = store.touch_session(stale_reader).await.unwrap_err();
             assert!(err.downcast_ref::<SessionConflict>().is_some());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn fast_tail_skips_full_decode_and_never_saved_destroy_skips_roundtrip()
+        -> crate::Result {
+            let mock = spawn_mock_redis().await?;
+            let store = RedisStore::from_url(&mock.url).await?;
+
+            // 1. Never-saved session destruction performs zero Redis commands.
+            let mut unsaved = Session::new();
+            unsaved.insert("draft", "local-only")?;
+            store.destroy_session(unsaved).await?;
+            {
+                let s = mock.state.lock().unwrap();
+                assert_eq!(s.evalsha_calls, 0);
+                assert_eq!(s.eval_calls, 0);
+                assert_eq!(s.del_calls, 0);
+            }
+
+            // 2. Special-character principal (containing quotes, backslashes, control chars,
+            // emoji, and the exact `},"v":2,"principal":"` decoy substring) + large payload
+            // never triggers full JSON decode across store (XX), touch, rotate, destroy,
+            // and destroy_principal.
+            let tricky_principal =
+                "a\"b\\c},\"v\":2,\"principal\":\"d\n\t\u{0007}🦀,\"id\":\"decoy\\\\";
+            let mut session = Session::new();
+            session.set_principal(tricky_principal);
+            session.insert("blob", "x".repeat(16_384))?;
+            session.expire_in(Duration::from_secs(120));
+            let cookie = store.store_session(session).await?.unwrap();
+
+            // Update existing session (STORE_LUA XX), touch (TOUCH_LUA), rotate (ROTATE_LUA).
+            let mut loaded = store.load_session(cookie).await?.unwrap();
+            assert_eq!(loaded.principal().as_deref(), Some(tricky_principal));
+            loaded.insert("step", 2_u32)?;
+            store.store_session(loaded.clone()).await?;
+
+            loaded.expire_in(Duration::from_secs(300));
+            store.touch_session(loaded.clone()).await?;
+
+            loaded.regenerate();
+            let rotated_cookie = store.store_session(loaded).await?.unwrap();
+            let after_rotate = store.load_session(rotated_cookie.clone()).await?.unwrap();
+            assert_eq!(after_rotate.principal().as_deref(), Some(tricky_principal));
+            assert_eq!(after_rotate.get::<u32>("step"), Some(2));
+            assert_eq!(after_rotate.get::<String>("blob").unwrap().len(), 16_384);
+
+            // Rebind principal -> cleans up old ZSET without full JSON decode.
+            let mut rebinding = after_rotate;
+            rebinding.set_principal("plain-principal");
+            store.store_session(rebinding).await?;
+            assert_eq!(store.destroy_principal(tricky_principal).await?, 0);
+            let escaped_decodes = mock.state.lock().unwrap().fast_escaped_principal_decodes;
+            assert_eq!(escaped_decodes, 4);
+
+            // Destroy session (DESTROY_LUA) cleans up plain-principal ZSET with zero JSON decode at
+            // all.
+            let for_destroy = store.load_session(rotated_cookie).await?.unwrap();
+            store.destroy_session(for_destroy).await?;
+            assert_eq!(store.destroy_principal("plain-principal").await?, 0);
+
+            let s = mock.state.lock().unwrap();
+            assert_eq!(
+                s.legacy_full_decodes, 0,
+                "WireSession v2 records must never fall back to full-payload JSON decoding"
+            );
+            assert_eq!(
+                s.fast_escaped_principal_decodes, escaped_decodes,
+                "unescaped principal must not invoke even single-string JSON decode"
+            );
+            assert_eq!(s.fast_tail_extractions, 5);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn adversarial_data_decoys_never_fool_tail_principal_extraction() -> crate::Result {
+            let mock = spawn_mock_redis().await?;
+            let store = RedisStore::from_url(&mock.url).await?;
+
+            // Case 1: principal = None, data contains decoy "principal" keys and raw tail markers.
+            let mut unbound = Session::new();
+            unbound.insert("principal", "decoy")?;
+            unbound.insert("v", 2_u8)?;
+            unbound.insert(
+                "nested",
+                serde_json::json!({"v": 2, "principal": "nested-decoy"}),
+            )?;
+            unbound.insert("attack", "},\"v\":2,\"principal\":\"evil\"")?;
+            unbound.expire_in(Duration::from_secs(60));
+            let unbound_cookie = store.store_session(unbound).await?.unwrap();
+
+            let mut loaded_unbound = store.load_session(unbound_cookie.clone()).await?.unwrap();
+            assert_eq!(loaded_unbound.principal(), None);
+            loaded_unbound.expire_in(Duration::from_secs(180));
+            store.touch_session(loaded_unbound.clone()).await?;
+            loaded_unbound.insert("extra", 1_u32)?;
+            store.store_session(loaded_unbound).await?;
+            assert!(mock.state.lock().unwrap().zsets.is_empty());
+
+            // Case 2: principal = Some("alice"), data contains competing decoys.
+            let mut bound = Session::new();
+            bound.set_principal("alice");
+            bound.insert("principal", "bob")?;
+            bound.insert("evil", "},\"v\":2,\"principal\":\"mallory\"")?;
+            bound.expire_in(Duration::from_secs(60));
+            let bound_cookie = store.store_session(bound).await?.unwrap();
+
+            let mut loaded_bound = store.load_session(bound_cookie.clone()).await?.unwrap();
+            loaded_bound.expire_in(Duration::from_secs(300));
+            store.touch_session(loaded_bound).await?;
+            assert_eq!(store.destroy_principal("bob").await?, 0);
+            assert_eq!(store.destroy_principal("mallory").await?, 0);
+            assert_eq!(store.destroy_principal("decoy").await?, 0);
+            assert_eq!(store.destroy_principal("evil").await?, 0);
+            assert!(store.load_session(bound_cookie.clone()).await?.is_some());
+            assert_eq!(store.destroy_principal("alice").await?, 1);
+            assert!(store.load_session(bound_cookie).await?.is_none());
+
+            let to_destroy = store.load_session(unbound_cookie.clone()).await?.unwrap();
+            store.destroy_session(to_destroy).await?;
+            assert!(store.load_session(unbound_cookie).await?.is_none());
+
+            // Zero full-payload decodes and zero escaped-principal decodes occurred.
+            {
+                let s = mock.state.lock().unwrap();
+                assert_eq!(s.legacy_full_decodes, 0);
+                assert_eq!(s.fast_escaped_principal_decodes, 0);
+                assert!(s.fast_tail_extractions >= 3);
+            }
+
+            // Case 3: Corrupted expiry header or truncated principal quote is rejected cleanly.
+            let mut bad_seed = Session::new();
+            bad_seed.expire_in(Duration::from_secs(60));
+            let bad_cookie = store.store_session(bad_seed).await?.unwrap();
+            let bad_id = Session::id_from_cookie_value(&bad_cookie)?;
+            let mut loaded_for_corrupt = store.load_session(bad_cookie).await?.unwrap();
+            mock.state.lock().unwrap().kv.insert(
+                format!("saysion/{bad_id}").into_bytes(),
+                format!(
+                    "{{\"id\":{},\"expiry\":null,\"other\":{{\"x\":1,\"data\":{{}}}},\"v\":2}}",
+                    serde_json::to_string(&bad_id)?
+                )
+                .into_bytes(),
+            );
+            loaded_for_corrupt.expire_in(Duration::from_secs(300));
+            let err = store.touch_session(loaded_for_corrupt).await.unwrap_err();
+            assert!(matches!(err, crate::SessionError::Codec(_)));
+
+            let mut trunc_seed = Session::new();
+            trunc_seed.expire_in(Duration::from_secs(60));
+            let trunc_cookie = store.store_session(trunc_seed).await?.unwrap();
+            let trunc_id = Session::id_from_cookie_value(&trunc_cookie)?;
+            let mut loaded_for_trunc = store.load_session(trunc_cookie).await?.unwrap();
+            mock.state.lock().unwrap().kv.insert(
+                format!("saysion/{trunc_id}").into_bytes(),
+                format!(
+                    "{{\"id\":{},\"expiry\":null,\"data\":{{}},\"v\":2,\"principal\":\"abc\\\"}}",
+                    serde_json::to_string(&trunc_id)?
+                )
+                .into_bytes(),
+            );
+            loaded_for_trunc.expire_in(Duration::from_secs(300));
+            let err = store.touch_session(loaded_for_trunc).await.unwrap_err();
+            assert!(matches!(err, crate::SessionError::Codec(_)));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn v0_8_0_and_current_nodes_interoperate_bidirectionally() -> crate::Result {
+            let mock = spawn_mock_redis().await?;
+            let store = RedisStore::from_url(&mock.url).await?;
+
+            // 1. Current node writes both unbound and principal-bound sessions.
+            // Verify wire payload is 100% byte-for-byte identical to v0.8.0 Session JSON,
+            // and an old v0.8.0 node's TOUCH_LUA touches both without -1 Codec errors.
+            for maybe_principal in [None, Some("rolling:alice"), Some("quote:\"bob\"\\ops")] {
+                let mut created = Session::new();
+                if let Some(p) = maybe_principal {
+                    created.set_principal(p);
+                }
+                created.insert("payload", "y".repeat(4096))?;
+                created.expire_in(Duration::from_secs(60));
+                let expected_v0_8_0_json = serde_json::to_string(&created)?;
+                let id = created.id();
+                let cookie = store.store_session(created).await?.unwrap();
+
+                let raw_in_redis = String::from_utf8(
+                    mock.state
+                        .lock()
+                        .unwrap()
+                        .kv
+                        .get(format!("saysion/{id}").as_bytes())
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+                assert_eq!(raw_in_redis, expected_v0_8_0_json);
+
+                // Simulate old v0.8.0 node touching the record written by current node.
+                let mut loaded_on_old = store.load_session(cookie.clone()).await?.unwrap();
+                let old_extended = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300);
+                loaded_on_old.set_expiry(old_extended);
+                mock.state.lock().unwrap().simulate_v0_8_0_touch = true;
+                store.touch_session(loaded_on_old).await?;
+                mock.state.lock().unwrap().simulate_v0_8_0_touch = false;
+
+                // Current node loads & touches the record touched by v0.8.0 with ZERO full decodes.
+                let decodes_before = mock.state.lock().unwrap().legacy_full_decodes;
+                let mut loaded_on_new = store.load_session(cookie.clone()).await?.unwrap();
+                assert_eq!(loaded_on_new.expiry(), Some(old_extended));
+                assert_eq!(loaded_on_new.principal().as_deref(), maybe_principal);
+                assert_eq!(loaded_on_new.get::<String>("payload").unwrap().len(), 4096);
+
+                let new_extended = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(600);
+                loaded_on_new.set_expiry(new_extended);
+                store.touch_session(loaded_on_new).await?;
+                assert_eq!(
+                    mock.state.lock().unwrap().legacy_full_decodes,
+                    decodes_before,
+                    "current node must fast-path records touched/written by v0.8.0"
+                );
+
+                // Rotate on current node, then touch on v0.8.0 node again.
+                let mut rotating = store.load_session(cookie).await?.unwrap();
+                rotating.regenerate();
+                let rotated_cookie = store.store_session(rotating).await?.unwrap();
+                assert_eq!(
+                    mock.state.lock().unwrap().legacy_full_decodes,
+                    decodes_before
+                );
+
+                let mut after_rotate_on_old =
+                    store.load_session(rotated_cookie.clone()).await?.unwrap();
+                after_rotate_on_old.expire_in(Duration::from_secs(900));
+                mock.state.lock().unwrap().simulate_v0_8_0_touch = true;
+                store.touch_session(after_rotate_on_old).await?;
+                mock.state.lock().unwrap().simulate_v0_8_0_touch = false;
+
+                if let Some(p) = maybe_principal {
+                    assert_eq!(store.destroy_principal(p).await?, 1);
+                    assert!(store.load_session(rotated_cookie).await?.is_none());
+                } else {
+                    let done = store.load_session(rotated_cookie.clone()).await?.unwrap();
+                    store.destroy_session(done).await?;
+                    assert!(store.load_session(rotated_cookie).await?.is_none());
+                }
+            }
+            assert_eq!(mock.state.lock().unwrap().legacy_full_decodes, 0);
+
+            // 2. Legacy v1 record (string-wrapped values, no `v` field) still falls back cleanly
+            // and upgrades to WireSession v2 upon store_session.
+            let seed_v1 = Session::new();
+            let v1_id = seed_v1.id();
+            let v1_cookie = seed_v1.into_cookie_value().unwrap();
+            let legacy_v1_json = format!(
+                "{{\"id\":{},\"expiry\":null,\"data\":{{\"count\":\"42\"}}}}",
+                serde_json::to_string(&v1_id)?
+            );
+            mock.state.lock().unwrap().kv.insert(
+                format!("saysion/{v1_id}").into_bytes(),
+                legacy_v1_json.into_bytes(),
+            );
+
+            let mut loaded_v1 = store.load_session(v1_cookie.clone()).await?.unwrap();
+            assert_eq!(loaded_v1.get::<u64>("count"), Some(42));
+            loaded_v1.expire_in(Duration::from_secs(120));
+            store.touch_session(loaded_v1).await?;
+            assert_eq!(mock.state.lock().unwrap().legacy_full_decodes, 1);
+
+            let mut to_upgrade = store.load_session(v1_cookie.clone()).await?.unwrap();
+            to_upgrade.set_principal("upgraded:user");
+            store.store_session(to_upgrade).await?;
+            assert_eq!(mock.state.lock().unwrap().legacy_full_decodes, 2);
+
+            let mut upgraded = store.load_session(v1_cookie.clone()).await?.unwrap();
+            upgraded.expire_in(Duration::from_secs(300));
+            store.touch_session(upgraded).await?;
+            assert_eq!(
+                mock.state.lock().unwrap().legacy_full_decodes,
+                2,
+                "upgraded v2 record must use fast tail extraction without full decode"
+            );
+            assert_eq!(store.destroy_principal("upgraded:user").await?, 1);
+            assert!(store.load_session(v1_cookie).await?.is_none());
             Ok(())
         }
     }
