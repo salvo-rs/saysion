@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use async_lock::RwLock;
 
 use crate::session_store::record_result;
-use crate::{PrincipalSessionStore, Result, Session, SessionStore};
+use crate::{ActiveSessionStore, PrincipalSessionStore, Result, Session, SessionStore};
 
 const SHARD_COUNT: usize = 64;
 const CLEANUP_BATCH_SIZE: usize = 256;
@@ -83,6 +83,32 @@ impl MemoryShard {
                 }
                 removed += 1;
             }
+        }
+        removed
+    }
+
+    fn destroy_principal_except(&mut self, principal: &str, keep_id: &str) -> u64 {
+        let Some((principal_key, mut ids)) = self.principals.remove_entry(principal) else {
+            return 0;
+        };
+        let kept = ids.take(keep_id);
+        let mut removed = 0_u64;
+        for id in ids {
+            if let Some((key, previous)) = self.records.remove_entry(id.as_ref()) {
+                if let Some(expiry) = previous.expiry() {
+                    self.expiries.remove(&(expiry, key));
+                }
+                removed += 1;
+            }
+        }
+        if let Some(kept_key) = kept
+            && self
+                .records
+                .get(kept_key.as_ref())
+                .is_some_and(|session| session.principal().as_deref() == Some(principal))
+        {
+            self.principals
+                .insert(principal_key, HashSet::from([kept_key]));
         }
         removed
     }
@@ -573,11 +599,42 @@ impl MemoryStore {
         }
         Ok(removed)
     }
+
+    /// Remove all sessions bound to `principal` except the session whose ID
+    /// equals `keep_id`, returning the number removed.
+    pub async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
+        // Lock all shards in ascending index order so a concurrent cross-shard
+        // rotation cannot move a sibling session from an unvisited shard into
+        // an already-visited shard and escape revocation.
+        let mut guards = Vec::with_capacity(self.inner.shards.len());
+        for slot in &self.inner.shards {
+            guards.push(slot.lock.write().await);
+        }
+        let mut removed = 0_u64;
+        for (slot, shard) in self.inner.shards.iter().zip(guards.iter_mut()) {
+            let count = shard.destroy_principal_except(principal, keep_id);
+            if count > 0 {
+                slot.sync_earliest(shard);
+                removed += count;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+impl ActiveSessionStore for MemoryStore {
+    async fn count_active(&self) -> Result<u64> {
+        Ok(MemoryStore::count_active(self).await as u64)
+    }
 }
 
 impl PrincipalSessionStore for MemoryStore {
     async fn destroy_principal(&self, principal: &str) -> Result<u64> {
         MemoryStore::destroy_principal(self, principal).await
+    }
+
+    async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
+        MemoryStore::destroy_principal_except(self, principal, keep_id).await
     }
 }
 
@@ -607,6 +664,16 @@ mod tests {
                 .filter_map(|(id, session)| session.expiry().map(|expiry| (expiry, id.clone())))
                 .collect();
             assert_eq!(state.expiries, expected);
+            let mut expected_principals: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
+            for (id, session) in &state.records {
+                if let Some(principal) = session.principal() {
+                    expected_principals
+                        .entry(Arc::from(principal))
+                        .or_default()
+                        .insert(id.clone());
+                }
+            }
+            assert_eq!(state.principals, expected_principals);
             assert_eq!(
                 slot.earliest_expiry_sec.load(Ordering::Acquire),
                 state.earliest_unix_sec()
@@ -1104,6 +1171,75 @@ mod tests {
         assert_eq!(loaded.get::<u32>("step"), Some(1));
         assert!(sibling.data_changed());
         assert_eq!(store.count().await, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn destroy_principal_except_keeps_target_across_shards_and_syncs_indexes() -> Result {
+        let store = MemoryStore::new();
+
+        let mut keep = Session::new();
+        keep.set_principal("alice");
+        keep.expire_in(Duration::from_secs(600));
+        let keep_initial_shard = shard_index(&keep.id());
+        let keep_cookie = store.store_session(keep).await?.unwrap();
+
+        // Rotate `keep` into a distinct shard so cross-shard principal tracking is exercised.
+        let mut rotated_keep = store.load_session(keep_cookie).await?.unwrap();
+        while shard_index(&rotated_keep.id()) == keep_initial_shard {
+            rotated_keep.regenerate();
+        }
+        let kept_id = rotated_keep.id();
+        let kept_shard = shard_index(&kept_id);
+        let kept_cookie = store.store_session(rotated_keep).await?.unwrap();
+
+        // Add sibling sessions on both the same shard as `kept_id` and on a different shard,
+        // including one shorter-TTL session (which becomes the shard's earliest expiry) and
+        // one permanent session.
+        let mut same_shard_sibling = Session::new();
+        while shard_index(&same_shard_sibling.id()) != kept_shard {
+            same_shard_sibling = Session::new();
+        }
+        same_shard_sibling.set_principal("alice");
+        same_shard_sibling.expire_in(Duration::from_secs(30));
+        let same_shard_cookie = store.store_session(same_shard_sibling).await?.unwrap();
+
+        let mut other_shard_permanent = Session::new();
+        while shard_index(&other_shard_permanent.id()) == kept_shard {
+            other_shard_permanent = Session::new();
+        }
+        other_shard_permanent.set_principal("alice");
+        let other_shard_cookie = store.store_session(other_shard_permanent).await?.unwrap();
+
+        let mut bob = Session::new();
+        bob.set_principal("bob");
+        let bob_cookie = store.store_session(bob).await?.unwrap();
+
+        assert_eq!(ActiveSessionStore::count_active(&store).await?, 4);
+        assert_eq!(store.destroy_principal_except("alice", &kept_id).await?, 2);
+        assert_all_shards_consistent(&store).await;
+
+        assert!(store.load_session(kept_cookie.clone()).await?.is_some());
+        assert!(store.load_session(same_shard_cookie).await?.is_none());
+        assert!(store.load_session(other_shard_cookie).await?.is_none());
+        assert!(store.load_session(bob_cookie.clone()).await?.is_some());
+        assert_eq!(ActiveSessionStore::count_active(&store).await?, 2);
+
+        // Repeating with the same kept_id is an idempotent no-op.
+        assert_eq!(store.destroy_principal_except("alice", &kept_id).await?, 0);
+        assert_all_shards_consistent(&store).await;
+
+        // Passing a non-existent keep_id removes the remaining session and drops the principal set.
+        assert_eq!(
+            store
+                .destroy_principal_except("alice", "nonexistent-session-id")
+                .await?,
+            1
+        );
+        assert!(store.load_session(kept_cookie).await?.is_none());
+        assert!(store.load_session(bob_cookie).await?.is_some());
+        assert_eq!(ActiveSessionStore::count_active(&store).await?, 1);
+        assert_all_shards_consistent(&store).await;
         Ok(())
     }
 }

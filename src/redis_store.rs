@@ -6,7 +6,7 @@ use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{AsyncCommands, Client};
 
 use crate::session_store::record_result;
-use crate::{PrincipalSessionStore, Result, Session, SessionStore};
+use crate::{ActiveSessionStore, PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_PREFIX: &str = "saysion/";
 const SCAN_BATCH_SIZE: usize = 256;
@@ -644,18 +644,33 @@ impl RedisStore {
         Ok(removed)
     }
 
-    /// Count sessions using incremental `SCAN` calls.
+    /// Destroy all sessions currently indexed under `principal` except the
+    /// session whose ID equals `keep_id`, returning the number of live session
+    /// keys removed.
     ///
-    /// The prefix is matched literally, including Redis glob characters.
-    /// The count is an estimate while keys are concurrently modified, since
-    /// `SCAN` can return duplicates or omit keys added during iteration.
-    /// A complete iteration visits the database keyspace even for a selective
-    /// prefix; the scan batch hint does not bound total work or elapsed time.
-    pub async fn count(&self) -> Result<usize> {
+    /// Uses the same snapshot-and-batch revocation semantics as
+    /// [`Self::destroy_principal`], preserving `keep_id` in both the keyspace
+    /// and the principal index (and restoring `PEXPIREAT` on the principal
+    /// sorted set when permanent sibling sessions are removed while a timed
+    /// `keep_id` remains).
+    pub async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
+        let mut conn = self.conn.clone();
+        let pkey = self.principal_key(principal);
+        let mut members = principal_snapshot(&mut conn, &pkey).await?;
+        members.retain(|id| id != keep_id);
+        let mut removed = 0_u64;
+        for batch in members.chunks(SCAN_BATCH_SIZE) {
+            removed += eval_principal_destroy_batch(&mut conn, &pkey, &self.prefix, batch).await?;
+        }
+        Ok(removed)
+    }
+
+    async fn scan_session_count(&self) -> Result<u64> {
         let mut conn = self.conn.clone();
         let pattern = prefix_pattern(&self.prefix);
+        let principal_prefix = self.principal_prefix();
         let mut cursor = 0;
-        let mut total = 0;
+        let mut total = 0_u64;
         loop {
             let (next, keys): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
                 .arg(cursor)
@@ -665,19 +680,39 @@ impl RedisStore {
                 .arg(SCAN_BATCH_SIZE)
                 .query_async(&mut conn)
                 .await?;
-            let principal_prefix = self.principal_prefix();
             total += keys
                 .iter()
                 .filter(|key| {
                     key.starts_with(self.prefix.as_bytes())
                         && !key.starts_with(principal_prefix.as_bytes())
                 })
-                .count();
+                .count() as u64;
             cursor = next;
             if cursor == 0 {
                 return Ok(total);
             }
         }
+    }
+
+    /// Count sessions using incremental `SCAN` calls.
+    ///
+    /// The prefix is matched literally, including Redis glob characters.
+    /// The count is an estimate while keys are concurrently modified, since
+    /// `SCAN` can return duplicates or omit keys added during iteration.
+    /// A complete iteration visits the database keyspace even for a selective
+    /// prefix; the scan batch hint does not bound total work or elapsed time.
+    pub async fn count(&self) -> Result<usize> {
+        Ok(usize::try_from(self.scan_session_count().await?)?)
+    }
+
+    /// Count active (unexpired) sessions using incremental `SCAN` calls.
+    ///
+    /// Redis evicts expired session keys natively via millisecond `PX` TTLs
+    /// (excluding them from `SCAN` results), while principal index keys are
+    /// filtered out. As with [`Self::count`], the count is an estimate under
+    /// concurrent key modifications and visits the database keyspace.
+    pub async fn count_active(&self) -> Result<u64> {
+        self.scan_session_count().await
     }
 }
 
@@ -972,9 +1007,19 @@ impl RedisStore {
     }
 }
 
+impl ActiveSessionStore for RedisStore {
+    async fn count_active(&self) -> Result<u64> {
+        RedisStore::count_active(self).await
+    }
+}
+
 impl PrincipalSessionStore for RedisStore {
     async fn destroy_principal(&self, principal: &str) -> Result<u64> {
         RedisStore::destroy_principal(self, principal).await
+    }
+
+    async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
+        RedisStore::destroy_principal_except(self, principal, keep_id).await
     }
 }
 
@@ -1161,7 +1206,29 @@ mod tests {
             let ttl: i64 = conn.pttl(&key).await?;
             assert!((1..=60_001).contains(&ttl));
         }
+
+        // Removing a permanent sibling via `destroy_principal_except` while keeping
+        // the timed session must also restore `PEXPIREAT` on the principal ZSET.
+        let mut permanent = Session::new();
+        permanent.set_principal("alice");
+        let permanent_cookie = store.store_session(permanent).await?.unwrap();
+        let ttl: i64 = conn.pttl(&key).await?;
+        assert_eq!(ttl, -1);
+        let members = principal_snapshot(&mut conn, &key).await?;
+        assert_eq!(members.len(), 2);
+        let permanent_id = Session::id_from_cookie_value(&permanent_cookie)?;
+        let timed_id = members
+            .into_iter()
+            .find(|id| id != &permanent_id)
+            .expect("timed session member");
+        assert_eq!(store.destroy_principal_except("alice", &timed_id).await?, 1);
+        assert!(store.load_session(permanent_cookie).await?.is_none());
+        let ttl: i64 = conn.pttl(&key).await?;
+        assert!((1..=60_001).contains(&ttl));
+        assert_eq!(store.count_active().await?, 1);
+
         assert_eq!(store.destroy_principal("alice").await?, 1);
+        assert_eq!(store.count_active().await?, 0);
         Ok(())
     }
 
@@ -1834,6 +1901,33 @@ return 1"
                                         let exists = usize::from(s.kv.contains_key(&args[1]));
                                         format!(":{exists}\r\n").into_bytes()
                                     }
+                                    "SCAN" => {
+                                        let keys: Vec<&[u8]> =
+                                            s.kv.keys()
+                                                .chain(s.zsets.keys())
+                                                .map(Vec::as_slice)
+                                                .collect();
+                                        let mut out =
+                                            format!("*2\r\n$1\r\n0\r\n*{}\r\n", keys.len())
+                                                .into_bytes();
+                                        for key in keys {
+                                            out.extend_from_slice(
+                                                format!("${}\r\n", key.len()).as_bytes(),
+                                            );
+                                            out.extend_from_slice(key);
+                                            out.extend_from_slice(b"\r\n");
+                                        }
+                                        out
+                                    }
+                                    "UNLINK" => {
+                                        let mut removed = 0usize;
+                                        for key in &args[1..] {
+                                            let hit_kv = s.kv.remove(key).is_some();
+                                            let hit_zset = s.zsets.remove(key).is_some();
+                                            removed += usize::from(hit_kv || hit_zset);
+                                        }
+                                        format!(":{removed}\r\n").into_bytes()
+                                    }
                                     "EVALSHA" => {
                                         s.evalsha_calls += 1;
                                         if args[1] == ROTATE_SHA1.as_bytes() {
@@ -2334,6 +2428,85 @@ return 1"
             );
             assert_eq!(store.destroy_principal("upgraded:user").await?, 1);
             assert!(store.load_session(v1_cookie).await?.is_none());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn destroy_principal_except_batches_and_count_active_excludes_principal_zsets()
+        -> crate::Result {
+            use crate::{ActiveSessionStore, PrincipalSessionStore};
+
+            let mock = spawn_mock_redis().await?;
+            let store = RedisStore::from_url(&mock.url).await?;
+
+            // Unrelated key outside `saysion/` prefix must never be counted.
+            mock.state
+                .lock()
+                .unwrap()
+                .kv
+                .insert(b"other-app/key".to_vec(), b"unrelated".to_vec());
+
+            let mut keep = Session::new();
+            keep.set_principal("alice");
+            keep.insert("role", "current-device")?;
+            let keep_id = keep.id();
+            let keep_cookie = store.store_session(keep).await?.unwrap();
+
+            // Create 260 sibling sessions for `alice` so revocation spans >1 batch of 256.
+            let mut sibling_cookies = Vec::with_capacity(260);
+            for idx in 0..260 {
+                let mut sibling = Session::new();
+                sibling.set_principal("alice");
+                sibling.insert("idx", idx)?;
+                sibling_cookies.push(store.store_session(sibling).await?.unwrap());
+            }
+
+            let mut bob = Session::new();
+            bob.set_principal("bob");
+            let bob_cookie = store.store_session(bob).await?.unwrap();
+
+            // `count_active` counts the 262 live sessions while excluding both
+            // `saysion/principal:alice` / `saysion/principal:bob` ZSET keys and
+            // `other-app/key`.
+            assert_eq!(store.count_active().await?, 262);
+            assert_eq!(ActiveSessionStore::count_active(&store).await?, 262);
+
+            let removed =
+                PrincipalSessionStore::destroy_principal_except(&store, "alice", &keep_id).await?;
+            assert_eq!(removed, 260);
+
+            // `keep_cookie` and `bob_cookie` remain active; all 260 siblings are gone.
+            let loaded_keep = store.load_session(keep_cookie.clone()).await?.unwrap();
+            assert_eq!(
+                loaded_keep.get::<String>("role").as_deref(),
+                Some("current-device")
+            );
+            assert!(store.load_session(bob_cookie.clone()).await?.is_some());
+            for cookie in sibling_cookies {
+                assert!(store.load_session(cookie).await?.is_none());
+            }
+            assert_eq!(store.count_active().await?, 2);
+
+            // Calling again with the same `keep_id` removes 0; calling with a non-existent
+            // `keep_id` removes the kept session and cleans up `alice`'s ZSET.
+            assert_eq!(store.destroy_principal_except("alice", &keep_id).await?, 0);
+            assert_eq!(
+                store
+                    .destroy_principal_except("alice", "missing-id")
+                    .await?,
+                1
+            );
+            assert!(store.load_session(keep_cookie).await?.is_none());
+            assert!(store.load_session(bob_cookie).await?.is_some());
+            assert_eq!(store.count_active().await?, 1);
+            assert!(
+                !mock
+                    .state
+                    .lock()
+                    .unwrap()
+                    .zsets
+                    .contains_key(b"saysion/principal:alice".as_slice())
+            );
             Ok(())
         }
     }

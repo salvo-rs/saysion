@@ -8,7 +8,7 @@ use mongodb::{Client, Collection, IndexModel};
 use serde::{Deserialize, Serialize};
 
 use crate::session_store::record_result;
-use crate::{PrincipalSessionStore, Result, Session, SessionStore};
+use crate::{ActiveSessionStore, PrincipalSessionStore, Result, Session, SessionStore};
 
 const DEFAULT_COLLECTION: &str = "saysion_sessions";
 
@@ -34,6 +34,15 @@ fn cutoff_datetime(now: &jiff::Timestamp) -> BsonDateTime {
     // still fetched and checked precisely by Session::validate_loaded.
     let millis = now.as_nanosecond().div_euclid(1_000_000);
     BsonDateTime::from_millis(i64::try_from(millis).expect("timestamp millis fit in i64"))
+}
+
+fn active_filter(now: &jiff::Timestamp) -> mongodb::bson::Document {
+    doc! {
+        "$or": [
+            { "expires_at": null },
+            { "expires_at": { "$gte": cutoff_datetime(now) } },
+        ],
+    }
 }
 
 fn lookup_filter(id: &str, now: &jiff::Timestamp) -> mongodb::bson::Document {
@@ -155,12 +164,34 @@ impl MongoDbStore {
             .deleted_count)
     }
 
-    /// Returns the exact number of stored sessions using the `_id` index.
+    /// Destroy all stored sessions bound to `principal` except the document
+    /// whose `_id` equals `keep_id`, returning the number of deleted documents.
+    pub async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
+        Ok(self
+            .coll()
+            .delete_many(doc! { "principal": principal, "_id": { "$ne": keep_id } })
+            .await?
+            .deleted_count)
+    }
+
+    /// Returns the exact number of stored session documents using the `_id`
+    /// index, including expired documents that MongoDB's background TTL monitor
+    /// has not yet removed.
     pub async fn count(&self) -> Result<u64> {
         Ok(self
             .coll()
             .count_documents(doc! {})
             .hint(mongodb::options::Hint::Name("_id_".to_owned()))
+            .await?)
+    }
+
+    /// Returns the exact number of active (unexpired) session documents at
+    /// millisecond `expires_at` index granularity, excluding expired documents
+    /// even before MongoDB's background TTL monitor reaps them.
+    pub async fn count_active(&self) -> Result<u64> {
+        Ok(self
+            .coll()
+            .count_documents(active_filter(&jiff::Timestamp::now()))
             .await?)
     }
 }
@@ -320,9 +351,19 @@ impl MongoDbStore {
     }
 }
 
+impl ActiveSessionStore for MongoDbStore {
+    async fn count_active(&self) -> Result<u64> {
+        MongoDbStore::count_active(self).await
+    }
+}
+
 impl PrincipalSessionStore for MongoDbStore {
     async fn destroy_principal(&self, principal: &str) -> Result<u64> {
         MongoDbStore::destroy_principal(self, principal).await
+    }
+
+    async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
+        MongoDbStore::destroy_principal_except(self, principal, keep_id).await
     }
 }
 
@@ -373,6 +414,17 @@ mod tests {
         let filter = lookup_filter("session-id", &jiff::Timestamp::UNIX_EPOCH);
         assert_eq!(filter.get_str("_id").unwrap(), "session-id");
         assert!(filter.get_array("$or").is_ok());
+
+        let active = active_filter(&jiff::Timestamp::UNIX_EPOCH);
+        assert_eq!(
+            active,
+            doc! {
+                "$or": [
+                    { "expires_at": null },
+                    { "expires_at": { "$gte": BsonDateTime::from_millis(0) } },
+                ],
+            }
+        );
     }
 
     #[test]

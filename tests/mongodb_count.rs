@@ -5,7 +5,7 @@ use std::io;
 use std::time::Duration;
 
 use mongodb::bson::{self, Document, doc};
-use saysion::MongoDbStore;
+use saysion::{ActiveSessionStore, MongoDbStore, PrincipalSessionStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -100,6 +100,10 @@ async fn peer() -> io::Result<Peer> {
                                         "firstBatch": [{ "n": 7_i64 }],
                                     }}
                                 },
+                                "delete" => {
+                                    sender.send(command).unwrap();
+                                    doc! { "ok": 1.0, "n": 3_i32 }
+                                },
                                 _ => doc! { "ok": 1.0 },
                             };
                             if reply(&mut socket, request, opcode, response).await.is_err() {
@@ -150,5 +154,94 @@ async fn exact_counts_use_id_index_and_keep_cloned_collection_names() -> saysion
             "count must remain an exact aggregation rather than metadata estimate"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn count_active_and_destroy_principal_except_emit_expected_mongodb_commands()
+-> saysion::Result {
+    let mut peer = peer().await?;
+    let store = MongoDbStore::from_uri(&peer.url, "audit")
+        .await?
+        .with_collection("active_sessions");
+
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            ActiveSessionStore::count_active(&store)
+        )
+        .await
+        .expect("count_active timed out")?,
+        7
+    );
+    let count_cmd = tokio::time::timeout(Duration::from_secs(2), peer.commands.recv())
+        .await
+        .expect("count_active command receive timed out")
+        .unwrap();
+    assert_eq!(count_cmd.get_str("aggregate").unwrap(), "active_sessions");
+    assert!(
+        !count_cmd.contains_key("hint"),
+        "count_active must not force the _id_ hint over the expires_at TTL index"
+    );
+    let first_stage = count_cmd
+        .get_array("pipeline")
+        .unwrap()
+        .first()
+        .and_then(bson::Bson::as_document)
+        .expect("$match stage");
+    let or_clauses = first_stage
+        .get_document("$match")
+        .unwrap()
+        .get_array("$or")
+        .unwrap();
+    assert_eq!(or_clauses.len(), 2);
+    assert_eq!(
+        or_clauses[0].as_document().unwrap(),
+        &doc! { "expires_at": null }
+    );
+    assert!(
+        or_clauses[1]
+            .as_document()
+            .unwrap()
+            .get_document("expires_at")
+            .unwrap()
+            .get_datetime("$gte")
+            .is_ok()
+    );
+
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            PrincipalSessionStore::destroy_principal_except(
+                &store,
+                "user:alice",
+                "keep-session-id"
+            )
+        )
+        .await
+        .expect("destroy_principal_except timed out")?,
+        3
+    );
+    let delete_cmd = tokio::time::timeout(Duration::from_secs(2), peer.commands.recv())
+        .await
+        .expect("delete command receive timed out")
+        .unwrap();
+    assert_eq!(delete_cmd.get_str("delete").unwrap(), "active_sessions");
+    let spec = delete_cmd
+        .get_array("deletes")
+        .unwrap()
+        .first()
+        .and_then(bson::Bson::as_document)
+        .expect("delete specification");
+    assert_eq!(
+        spec.get_document("q").unwrap(),
+        &doc! { "principal": "user:alice", "_id": { "$ne": "keep-session-id" } }
+    );
+    assert_eq!(
+        spec.get_i32("limit")
+            .or_else(|_| spec.get_i64("limit").map(|v| v as i32))
+            .unwrap(),
+        0
+    );
     Ok(())
 }

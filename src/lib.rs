@@ -51,6 +51,7 @@ pub type Error = SessionError;
 /// A `Result` alias defaulting to `()` and using [`SessionError`].
 pub type Result<T = ()> = std::result::Result<T, SessionError>;
 
+mod active_store;
 mod cookie_store;
 mod error;
 mod expired_store;
@@ -76,6 +77,7 @@ mod redis_store;
 ))]
 mod sqlx_store;
 
+pub use active_store::ActiveSessionStore;
 pub use cookie_store::CookieStore;
 #[cfg(feature = "encrypted-cookie")]
 pub use encrypted_cookie_store::EncryptedCookieStore;

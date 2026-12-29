@@ -288,6 +288,44 @@ async fn pg_principal_revocation_blocks_later_rotation() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL; exercised by the backend CI job"]
+async fn pg_destroy_principal_except_preserves_kept_session_and_excludes_expired_from_count_active()
+{
+    let store = fresh_store().await;
+
+    let mut kept = Session::new();
+    kept.set_principal("alice");
+    kept.expire_in(Duration::from_secs(300));
+    let kept_id = kept.id();
+    let kept_cookie = store.store_session(kept).await.unwrap().unwrap();
+
+    let mut other_device = Session::new();
+    other_device.set_principal("alice");
+    let other_cookie = store.store_session(other_device).await.unwrap().unwrap();
+
+    let mut expired = Session::new();
+    expired
+        .set_expiry(saysion::jiff::Timestamp::now() - saysion::jiff::SignedDuration::from_secs(5));
+    store.store_session(expired).await.unwrap();
+
+    assert_eq!(store.count().await.unwrap(), 3);
+    assert_eq!(store.count_active().await.unwrap(), 2);
+    assert_eq!(
+        store
+            .destroy_principal_except("alice", &kept_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store.load_session(kept_cookie).await.unwrap().is_some());
+    assert!(store.load_session(other_cookie).await.unwrap().is_none());
+    assert_eq!(store.count().await.unwrap(), 2);
+    assert_eq!(store.count_active().await.unwrap(), 1);
+
+    store.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; exercised by the backend CI job"]
 async fn pg_concurrent_first_migrations_create_one_usable_table() {
     use std::sync::Arc;
 

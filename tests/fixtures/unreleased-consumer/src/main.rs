@@ -1,7 +1,16 @@
 use saysion::{
-    Session, SessionConflict, SessionDeleteGuard, SessionSave, SessionSnapshot, SessionStore,
-    SessionWriteGuard, SignedCookieStore,
+    ActiveSessionStore, MemoryStore, PrincipalSessionStore, Session, SessionConflict,
+    SessionDeleteGuard, SessionSave, SessionSnapshot, SessionStore, SessionWriteGuard,
+    SignedCookieStore,
 };
+
+async fn typecheck_principal_and_active_traits<S>(store: &S) -> saysion::Result<u64>
+where
+    S: PrincipalSessionStore + ActiveSessionStore,
+{
+    let _removed = store.destroy_principal_except("user:1", "keep-id").await?;
+    store.count_active().await
+}
 
 // Type-check the asynchronous coordination API without driving any future or
 // pretending to perform a backend write/deletion in this consumer fixture.
@@ -25,8 +34,8 @@ async fn typecheck_guarded_delete(mut session: Session) -> saysion::Result {
 }
 
 fn main() -> saysion::Result {
-    let store = SignedCookieStore::new([42; 32])?
-        .with_max_lifetime(std::time::Duration::from_secs(3600));
+    let store =
+        SignedCookieStore::new([42; 32])?.with_max_lifetime(std::time::Duration::from_secs(3600));
     let mut session = Session::new();
     let _renewed: bool = session.expire_in_if_remaining_below(
         std::time::Duration::from_secs(1800),
@@ -54,6 +63,10 @@ fn main() -> saysion::Result {
     let _complete: fn(SessionSave) -> Option<String> = SessionSave::complete;
     let _load: fn(Session, &str) -> saysion::Result<Option<Session>> = Session::validate_loaded;
     let _delete: fn(&mut Session) -> saysion::Result<String> = Session::prepare_delete;
-    let _guarded_protocol = (typecheck_guarded_write, typecheck_guarded_delete);
+    let _guarded_protocol = (
+        typecheck_guarded_write,
+        typecheck_guarded_delete,
+        typecheck_principal_and_active_traits::<MemoryStore>,
+    );
     Ok(())
 }
