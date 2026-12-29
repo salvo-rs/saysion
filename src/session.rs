@@ -211,29 +211,6 @@ impl Serialize for WireSession<'_> {
     }
 }
 
-#[cfg(any(test, feature = "redis"))]
-struct RedisWireSession<'a> {
-    v: u8,
-    principal: Option<&'a str>,
-    id: &'a str,
-    expiry: Option<Timestamp>,
-    data: &'a HashMap<String, RawJson>,
-}
-
-#[cfg(any(test, feature = "redis"))]
-impl Serialize for RedisWireSession<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("Session", 5)?;
-        state.serialize_field("v", &self.v)?;
-        state.serialize_field("principal", &self.principal)?;
-        state.serialize_field("id", self.id)?;
-        state.serialize_field("expiry", &self.expiry)?;
-        state.serialize_field("data", &self.data)?;
-        state.end()
-    }
-}
-
 #[derive(Deserialize)]
 struct OwnedJsonWireSession {
     id: String,
@@ -752,6 +729,7 @@ impl Session {
 
     #[cfg(any(
         test,
+        feature = "redis",
         feature = "mongodb",
         feature = "sqlx-postgres",
         feature = "sqlx-sqlite",
@@ -760,33 +738,6 @@ impl Session {
     pub(crate) fn serialize_json(&self) -> Result<SerializedJson, serde_json::Error> {
         let ((id, expiry, principal, json), revision) = self.serialize_with(|wire| {
             let json = serde_json::to_string(wire)?;
-            Ok((
-                wire.id.to_owned(),
-                wire.expiry,
-                wire.principal.map(str::to_owned),
-                json,
-            ))
-        })?;
-        Ok(SerializedJson {
-            id,
-            expiry,
-            principal,
-            json,
-            revision,
-        })
-    }
-
-    #[cfg(any(test, feature = "redis"))]
-    pub(crate) fn serialize_redis_json(&self) -> Result<SerializedJson, serde_json::Error> {
-        let ((id, expiry, principal, json), revision) = self.serialize_with(|wire| {
-            let redis_wire = RedisWireSession {
-                v: JSON_FORMAT_VERSION,
-                principal: wire.principal,
-                id: wire.id,
-                expiry: wire.expiry,
-                data: wire.data,
-            };
-            let json = serde_json::to_string(&redis_wire)?;
             Ok((
                 wire.id.to_owned(),
                 wire.expiry,
@@ -2503,15 +2454,24 @@ mod persistence_tests {
     }
 
     #[test]
-    fn serialize_redis_json_places_deterministic_header_and_roundtrips() -> crate::Result {
+    fn serialize_json_preserves_v0_8_0_header_and_deterministic_tail() -> crate::Result {
         let mut unbound = Session::new();
-        unbound.insert("nested", serde_json::json!({"a": [1, 2], "data": "tricky"}))?;
-        let captured_unbound = unbound.serialize_redis_json()?;
+        unbound.insert(
+            "nested",
+            serde_json::json!({"a": [1, 2], "data": "tricky", "principal": "decoy"}),
+        )?;
+        let captured_unbound = unbound.serialize_json()?;
+        let id_json = serde_json::to_string(&unbound.id())?;
         assert!(
             captured_unbound
                 .json
-                .starts_with(r#"{"v":2,"principal":null,"id":""#),
-            "unexpected redis prefix: {}",
+                .starts_with(&format!("{{\"id\":{id_json},\"expiry\":null,\"data\":{{")),
+            "unexpected wire prefix: {}",
+            captured_unbound.json
+        );
+        assert!(
+            captured_unbound.json.ends_with(r#"},"v":2}"#),
+            "unexpected unbound wire tail: {}",
             captured_unbound.json
         );
         let decoded_unbound: Session = serde_json::from_str(&captured_unbound.json)?;
@@ -2519,20 +2479,30 @@ mod persistence_tests {
         assert_eq!(decoded_unbound.principal(), None);
         assert_eq!(
             decoded_unbound.get::<serde_json::Value>("nested"),
-            Some(serde_json::json!({"a": [1, 2], "data": "tricky"}))
+            Some(serde_json::json!({"a": [1, 2], "data": "tricky", "principal": "decoy"}))
         );
 
-        let tricky_principal = "acct:\"alice\"\\admin\n\t\u{0000}🦀,\"id\":\"fake\"";
+        let tricky_principal =
+            "acct:\"alice\"\\admin\n\t\u{0000}🦀},\"v\":2,\"principal\":\"fake\"";
         let mut bound = Session::new();
         bound.set_principal(tricky_principal);
         bound.expire_in(std::time::Duration::from_secs(120));
         bound.insert("ok", true)?;
-        let captured_bound = bound.serialize_redis_json()?;
+        let captured_bound = bound.serialize_json()?;
+        let bound_id_json = serde_json::to_string(&bound.id())?;
+        let principal_json = serde_json::to_string(tricky_principal)?;
         assert!(
             captured_bound
                 .json
-                .starts_with(r#"{"v":2,"principal":"acct:\"alice\"\\admin\n\t\u0000"#),
-            "unexpected escaped redis prefix: {}",
+                .starts_with(&format!("{{\"id\":{bound_id_json},\"expiry\":\"")),
+            "unexpected bound wire prefix: {}",
+            captured_bound.json
+        );
+        assert!(
+            captured_bound
+                .json
+                .ends_with(&format!(r#"}},"v":2,"principal":{principal_json}}}"#)),
+            "unexpected bound wire tail: {}",
             captured_bound.json
         );
         let decoded_bound: Session = serde_json::from_str(&captured_bound.json)?;
