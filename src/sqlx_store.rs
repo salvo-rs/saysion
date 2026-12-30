@@ -33,6 +33,9 @@ struct PrebuiltSql {
     delete_one: String,
     delete_by_principal: String,
     delete_by_principal_except: String,
+    list_by_principal: String,
+    select_principal_session_for_delete: String,
+    delete_principal_session: String,
     clear: String,
     count: String,
     count_active: String,
@@ -75,6 +78,45 @@ fn expiry_unix(expiry: Option<Timestamp>) -> Option<i64> {
 
 fn parse_session(json: &str, cookie_value: &str) -> crate::Result<Option<Session>> {
     serde_json::from_str::<Session>(json)?.validate_loaded(cookie_value)
+}
+
+fn collect_principal_snapshots(
+    rows: Vec<(String, String)>,
+    principal: &str,
+    now: Timestamp,
+) -> crate::Result<Vec<crate::SessionSnapshot>> {
+    let mut snapshots = Vec::with_capacity(rows.len());
+    for (row_id, json) in rows {
+        let snapshot = crate::SessionSnapshot::from_json(&json)?;
+        if snapshot.id() != row_id {
+            return Err(crate::SessionError::invalid_token(
+                "stored session ID does not match record key",
+            ));
+        }
+        if snapshot.principal() == Some(principal)
+            && snapshot.expiry().is_none_or(|&expiry| expiry >= now)
+        {
+            snapshots.push(snapshot);
+        }
+    }
+    snapshots.sort_by(|a, b| a.id().cmp(b.id()));
+    Ok(snapshots)
+}
+
+fn inspect_principal_session_for_delete(
+    json: &str,
+    expected_id: &str,
+    expected_principal: &str,
+    now: Timestamp,
+) -> crate::Result<bool> {
+    let snapshot = crate::SessionSnapshot::from_json(json)?;
+    if snapshot.id() != expected_id {
+        return Err(crate::SessionError::invalid_token(
+            "stored session ID does not match record key",
+        ));
+    }
+    Ok(snapshot.principal() == Some(expected_principal)
+        && snapshot.expiry().is_none_or(|&expiry| expiry >= now))
 }
 
 /// Confirm a committed write while its lifecycle guard is held. Poll the
@@ -262,6 +304,39 @@ macro_rules! impl_sqlx_session_store {
                     keep_id
                 )
             }
+
+            /// Return read-only [`crate::SessionSnapshot`]s of all active
+            /// (unexpired) sessions bound to `principal`, sorted by
+            /// [`crate::SessionSnapshot::id`] ascending.
+            pub async fn list_principal(
+                &self,
+                principal: &str,
+            ) -> crate::Result<Vec<crate::SessionSnapshot>> {
+                let now = Timestamp::now();
+                let rows: Vec<(String, String)> =
+                    sqlx::query_as(AssertSqlSafe(self.sql.list_by_principal.as_str()))
+                        .bind(principal)
+                        .bind(unix_seconds(now))
+                        .fetch_all(&self.pool)
+                        .await?;
+                collect_principal_snapshots(rows, principal, now)
+            }
+
+            /// Atomically delete `session_id` only if it currently exists, is
+            /// not expired (at exact timestamp precision), and is bound to
+            /// `principal`.
+            pub async fn destroy_principal_session(
+                &self,
+                principal: &str,
+                session_id: &str,
+            ) -> crate::Result<bool> {
+                impl_sqlx_session_store!(
+                    @revoke_one $revocation_mode,
+                    self,
+                    principal,
+                    session_id
+                )
+            }
         }
 
         impl crate::ActiveSessionStore for $Store {
@@ -281,6 +356,21 @@ macro_rules! impl_sqlx_session_store {
                 keep_id: &str,
             ) -> crate::Result<u64> {
                 <$Store>::destroy_principal_except(self, principal, keep_id).await
+            }
+
+            async fn list_principal(
+                &self,
+                principal: &str,
+            ) -> crate::Result<Vec<crate::SessionSnapshot>> {
+                <$Store>::list_principal(self, principal).await
+            }
+
+            async fn destroy_principal_session(
+                &self,
+                principal: &str,
+                session_id: &str,
+            ) -> crate::Result<bool> {
+                <$Store>::destroy_principal_session(self, principal, session_id).await
             }
         }
 
@@ -485,6 +575,70 @@ macro_rules! impl_sqlx_session_store {
                 .rows_affected(),
         )
     };
+    (@revoke sqlite, $self:ident, $principal:ident) => {
+        impl_sqlx_session_store!(@revoke direct, $self, $principal)
+    };
+    (@revoke_except sqlite, $self:ident, $principal:ident, $keep_id:ident) => {
+        impl_sqlx_session_store!(@revoke_except direct, $self, $principal, $keep_id)
+    };
+    (@revoke_one postgres, $self:ident, $principal:ident, $session_id:ident) => {
+        impl_sqlx_session_store!(@revoke_one direct, $self, $principal, $session_id)
+    };
+    (@revoke_one direct, $self:ident, $principal:ident, $session_id:ident) => {{
+        let now = Timestamp::now();
+        let mut tx = $self.pool.begin().await?;
+        let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(
+            $self.sql.select_principal_session_for_delete.as_str(),
+        ))
+        .bind($session_id)
+        .bind($principal)
+        .bind(unix_seconds(now))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((json,)) = row else {
+            return Ok(false);
+        };
+        if !inspect_principal_session_for_delete(&json, $session_id, $principal, now)? {
+            return Ok(false);
+        }
+        let deleted = sqlx::query(AssertSqlSafe($self.sql.delete_principal_session.as_str()))
+            .bind($session_id)
+            .bind($principal)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(deleted)
+    }};
+    (@revoke_one sqlite, $self:ident, $principal:ident, $session_id:ident) => {{
+        let now = Timestamp::now();
+        let mut conn = $self.pool.acquire().await?;
+        let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE").await?;
+        let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(
+            $self.sql.select_principal_session_for_delete.as_str(),
+        ))
+        .bind($session_id)
+        .bind($principal)
+        .bind(unix_seconds(now))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((json,)) = row else {
+            return Ok(false);
+        };
+        if !inspect_principal_session_for_delete(&json, $session_id, $principal, now)? {
+            return Ok(false);
+        }
+        let deleted = sqlx::query(AssertSqlSafe($self.sql.delete_principal_session.as_str()))
+            .bind($session_id)
+            .bind($principal)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(deleted)
+    }};
     (
         @exec_touch indexed,
         $self:ident,
@@ -563,6 +717,14 @@ mod pg {
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = $1");
         let delete_by_principal_except =
             format!("DELETE FROM {table} WHERE principal = $1 AND id <> $2");
+        let list_by_principal = format!(
+            "SELECT id, session FROM {table} WHERE principal = $1 AND (expires IS NULL OR expires >= $2)"
+        );
+        let select_principal_session_for_delete = format!(
+            "SELECT session FROM {table} WHERE id = $1 AND principal = $2 AND (expires IS NULL OR expires >= $3) FOR UPDATE"
+        );
+        let delete_principal_session =
+            format!("DELETE FROM {table} WHERE id = $1 AND principal = $2");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
         let count_active =
@@ -581,6 +743,9 @@ mod pg {
             delete_one,
             delete_by_principal,
             delete_by_principal_except,
+            list_by_principal,
+            select_principal_session_for_delete,
+            delete_principal_session,
             clear,
             count,
             count_active,
@@ -1007,6 +1172,14 @@ mod sqlite {
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");
         let delete_by_principal_except =
             format!("DELETE FROM {table} WHERE principal = ? AND id <> ?");
+        let list_by_principal = format!(
+            "SELECT id, session FROM {table} WHERE principal = ? AND (expires IS NULL OR expires >= ?)"
+        );
+        let select_principal_session_for_delete = format!(
+            "SELECT session FROM {table} WHERE id = ? AND principal = ? AND (expires IS NULL OR expires >= ?)"
+        );
+        let delete_principal_session =
+            format!("DELETE FROM {table} WHERE id = ? AND principal = ?");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
         let count_active =
@@ -1025,6 +1198,9 @@ mod sqlite {
             delete_one,
             delete_by_principal,
             delete_by_principal_except,
+            list_by_principal,
+            select_principal_session_for_delete,
+            delete_principal_session,
             clear,
             count,
             count_active,
@@ -1038,7 +1214,7 @@ mod sqlite {
         pool: SqlitePool,
         max_json_bytes: Option::<usize>::None,
         touch_mode: indexed,
-        revocation_mode: direct
+        revocation_mode: sqlite
     );
 
     impl SqlxSqliteStore {
@@ -1315,6 +1491,14 @@ mod mysql {
         let delete_by_principal = format!("DELETE FROM {table} WHERE principal = ?");
         let delete_by_principal_except =
             format!("DELETE FROM {table} WHERE principal = ? AND id <> ?");
+        let list_by_principal = format!(
+            "SELECT id, session FROM {table} WHERE principal = ? AND (expires IS NULL OR expires >= ?)"
+        );
+        let select_principal_session_for_delete = format!(
+            "SELECT session FROM {table} WHERE id = ? AND principal = ? AND (expires IS NULL OR expires >= ?) FOR UPDATE"
+        );
+        let delete_principal_session =
+            format!("DELETE FROM {table} WHERE id = ? AND principal = ?");
         let clear = format!("DELETE FROM {table}");
         let count = format!("SELECT COUNT(*) FROM {table}");
         let count_active =
@@ -1332,6 +1516,9 @@ mod mysql {
             delete_one,
             delete_by_principal,
             delete_by_principal_except,
+            list_by_principal,
+            select_principal_session_for_delete,
+            delete_principal_session,
             clear,
             count,
             count_active,
@@ -1499,6 +1686,18 @@ mod sql_builder_tests {
             "DELETE FROM app.sessions WHERE principal = $1 AND id <> $2"
         );
         assert_eq!(
+            store.sql.list_by_principal,
+            "SELECT id, session FROM app.sessions WHERE principal = $1 AND (expires IS NULL OR expires >= $2)"
+        );
+        assert_eq!(
+            store.sql.select_principal_session_for_delete,
+            "SELECT session FROM app.sessions WHERE id = $1 AND principal = $2 AND (expires IS NULL OR expires >= $3) FOR UPDATE"
+        );
+        assert_eq!(
+            store.sql.delete_principal_session,
+            "DELETE FROM app.sessions WHERE id = $1 AND principal = $2"
+        );
+        assert_eq!(
             store.sql.count_active,
             "SELECT COUNT(*) FROM app.sessions WHERE expires IS NULL OR expires >= $1"
         );
@@ -1516,6 +1715,18 @@ mod sql_builder_tests {
             "DELETE FROM sessions WHERE principal = ? AND id <> ?"
         );
         assert_eq!(
+            store.sql.list_by_principal,
+            "SELECT id, session FROM sessions WHERE principal = ? AND (expires IS NULL OR expires >= ?)"
+        );
+        assert_eq!(
+            store.sql.select_principal_session_for_delete,
+            "SELECT session FROM sessions WHERE id = ? AND principal = ? AND (expires IS NULL OR expires >= ?)"
+        );
+        assert_eq!(
+            store.sql.delete_principal_session,
+            "DELETE FROM sessions WHERE id = ? AND principal = ?"
+        );
+        assert_eq!(
             store.sql.count_active,
             "SELECT COUNT(*) FROM sessions WHERE expires IS NULL OR expires >= ?"
         );
@@ -1531,6 +1742,18 @@ mod sql_builder_tests {
         assert_eq!(
             store.sql.delete_by_principal_except,
             "DELETE FROM `app`.`sessions` WHERE principal = ? AND id <> ?"
+        );
+        assert_eq!(
+            store.sql.list_by_principal,
+            "SELECT id, session FROM `app`.`sessions` WHERE principal = ? AND (expires IS NULL OR expires >= ?)"
+        );
+        assert_eq!(
+            store.sql.select_principal_session_for_delete,
+            "SELECT session FROM `app`.`sessions` WHERE id = ? AND principal = ? AND (expires IS NULL OR expires >= ?) FOR UPDATE"
+        );
+        assert_eq!(
+            store.sql.delete_principal_session,
+            "DELETE FROM `app`.`sessions` WHERE id = ? AND principal = ?"
         );
         assert_eq!(
             store.sql.count_active,
