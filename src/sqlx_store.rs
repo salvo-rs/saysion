@@ -581,9 +581,45 @@ macro_rules! impl_sqlx_session_store {
     (@revoke_except sqlite, $self:ident, $principal:ident, $keep_id:ident) => {
         impl_sqlx_session_store!(@revoke_except direct, $self, $principal, $keep_id)
     };
-    (@revoke_one postgres, $self:ident, $principal:ident, $session_id:ident) => {
-        impl_sqlx_session_store!(@revoke_one direct, $self, $principal, $session_id)
-    };
+    (@revoke_one postgres, $self:ident, $principal:ident, $session_id:ident) => {{
+        let now = Timestamp::now();
+        let mut tx = $self.pool.begin().await?;
+        // Acquire `ROW EXCLUSIVE` up front before `SELECT ... FOR UPDATE` (`ROW SHARE`).
+        // `destroy_principal` and `destroy_principal_except` take `SHARE ROW EXCLUSIVE`,
+        // which does not conflict with `ROW SHARE` but conflicts with `ROW EXCLUSIVE`.
+        // Taking `ROW EXCLUSIVE` first prevents a `ROW SHARE` -> `ROW EXCLUSIVE` upgrade
+        // deadlock against concurrent bulk principal revocations while still allowing
+        // concurrent row-level writes and targeted revocations to run in parallel.
+        sqlx::query(AssertSqlSafe(format!(
+            "LOCK TABLE {} IN ROW EXCLUSIVE MODE",
+            $self.sql.table
+        )))
+        .execute(&mut *tx)
+        .await?;
+        let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(
+            $self.sql.select_principal_session_for_delete.as_str(),
+        ))
+        .bind($session_id)
+        .bind($principal)
+        .bind(unix_seconds(now))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((json,)) = row else {
+            return Ok(false);
+        };
+        if !inspect_principal_session_for_delete(&json, $session_id, $principal, now)? {
+            return Ok(false);
+        }
+        let deleted = sqlx::query(AssertSqlSafe($self.sql.delete_principal_session.as_str()))
+            .bind($session_id)
+            .bind($principal)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(deleted)
+    }};
     (@revoke_one direct, $self:ident, $principal:ident, $session_id:ident) => {{
         let now = Timestamp::now();
         let mut tx = $self.pool.begin().await?;
