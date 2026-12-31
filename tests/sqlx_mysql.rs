@@ -1344,3 +1344,285 @@ async fn mysql_interrupted_rotation_after_delete_after_insert_and_unknown_commit
         store.finish().await;
     }
 }
+
+#[tokio::test]
+#[ignore = "requires MySQL; exercised by the backend CI job"]
+async fn mysql_cancelled_read_committed_setup_detaches_connection_and_preserves_pool_isolation() {
+    use std::str::FromStr as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let store = fresh_store().await;
+    let base_opts = sqlx::mysql::MySqlConnectOptions::from_str(&url()).unwrap();
+    let upstream = format!("{}:{}", base_opts.get_host(), base_opts.get_port());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pause_begin = std::sync::Arc::new(AtomicBool::new(false));
+    let proxy_pause = std::sync::Arc::clone(&pause_begin);
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    let sync_pair = std::sync::Arc::new(std::sync::Mutex::new(Some((arrived_tx, resume_rx))));
+
+    let proxy_task = tokio::spawn(async move {
+        let mut conns = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((client_sock, _)) = accepted else { break };
+                    let upstream = upstream.clone();
+                    let conn_pause = std::sync::Arc::clone(&proxy_pause);
+                    let conn_sync = std::sync::Arc::clone(&sync_pair);
+                    conns.spawn(async move {
+                        let Ok(server_sock) = tokio::net::TcpStream::connect(&upstream).await else {
+                            return;
+                        };
+                        let (mut c_read, mut c_write) = client_sock.into_split();
+                        let (mut s_read, mut s_write) = server_sock.into_split();
+                        let s_to_c = tokio::spawn(async move {
+                            let mut buf = [0_u8; 4096];
+                            while let Ok(n) = s_read.read(&mut buf).await {
+                                if n == 0 || c_write.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        let mut buf = [0_u8; 4096];
+                        while let Ok(n) = c_read.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let is_begin = conn_pause.load(Ordering::SeqCst)
+                                && n == 10
+                                && buf[4] == 0x03
+                                && &buf[5..10] == b"BEGIN";
+                            if is_begin {
+                                conn_pause.store(false, Ordering::SeqCst);
+                                let taken = conn_sync.lock().unwrap().take();
+                                if let Some((arrived, resume)) = taken {
+                                    let _ = arrived.send(());
+                                    let _ = resume.await;
+                                }
+                            }
+                            if s_write.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = s_to_c.await;
+                    });
+                },
+                _ = conns.join_next(), if !conns.is_empty() => {}
+            }
+        }
+    });
+
+    let proxy_opts = base_opts
+        .host("127.0.0.1")
+        .port(port)
+        .ssl_mode(sqlx::mysql::MySqlSslMode::Disabled);
+    let single_pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(proxy_opts)
+        .await
+        .unwrap();
+    let initial_cid: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+        .fetch_one(&single_pool)
+        .await
+        .unwrap();
+
+    let single_store =
+        SqlxMySqlStore::new(single_pool.clone()).with_table(AssertSqlSafe(store.table.as_str()));
+
+    // Pause right on `BEGIN` (after `SET TRANSACTION ISOLATION LEVEL READ COMMITTED`
+    // has already succeeded on `initial_cid` while `MysqlReadCommittedConn` is armed).
+    pause_begin.store(true, Ordering::SeqCst);
+    let rev_task = tokio::spawn({
+        let single_store = single_store.clone();
+        async move { single_store.destroy_principal("alice").await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), arrived_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Abort the future while `MysqlReadCommittedConn` is still armed!
+    rev_task.abort();
+    let _ = rev_task.await;
+    let _ = resume_tx.send(());
+
+    // The next checkout from `single_pool` MUST have opened a fresh connection
+    // (`next_cid != initial_cid`) and run transactions at REPEATABLE-READ.
+    let mut tx = single_pool.begin().await.unwrap();
+    let next_cid: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let isolation: String = sqlx::query_scalar("SELECT @@transaction_isolation")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_ne!(
+        next_cid, initial_cid,
+        "armed MysqlReadCommittedConn drop must detach the half-configured connection"
+    );
+    assert_eq!(isolation, "REPEATABLE-READ");
+
+    single_pool.close().await;
+    proxy_task.abort();
+    store.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires MySQL; exercised by the backend CI job"]
+async fn mysql_ungated_concurrent_multi_session_rotations_and_revocations_never_surface_deadlock() {
+    use std::sync::Arc;
+
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(16)
+        .connect(&url())
+        .await
+        .unwrap();
+    let table = format!("saysion_stress_{:016x}", rand::random::<u64>());
+    let store = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(table.as_str()));
+    store.migrate().await.unwrap();
+
+    for round in 0..10_u32 {
+        let mut cookies = Vec::with_capacity(10);
+        let mut ids = Vec::with_capacity(10);
+        for idx in 0..10_u32 {
+            let mut s = Session::new();
+            s.set_principal("stress-alice");
+            s.insert("idx", idx).unwrap();
+            s.expire_in(Duration::from_secs(300));
+            ids.push(s.id());
+            cookies.push(store.store_session(s).await.unwrap().unwrap());
+        }
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(15));
+        let mut tasks = tokio::task::JoinSet::new();
+
+        // 6 concurrent rotations of distinct sessions for the same principal.
+        for cookie in cookies.iter().take(6).cloned() {
+            let store = store.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                let mut loaded = store.load_session(cookie).await?.unwrap();
+                loaded.regenerate();
+                loaded.insert("rotated", true)?;
+                barrier.wait().await;
+                match store.store_session(loaded).await {
+                    Ok(_) | Err(saysion::SessionError::Conflict(_)) => Ok(()),
+                    Err(other) => Err(other),
+                }
+            });
+        }
+
+        // 2 concurrent updates (including principal rebinding) + 1 touch + 1 single destroy.
+        {
+            let store = store.clone();
+            let cookie = cookies[6].clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                let mut loaded = store.load_session(cookie).await?.unwrap();
+                loaded.set_principal("stress-rebound");
+                barrier.wait().await;
+                match store.store_session(loaded).await {
+                    Ok(_) | Err(saysion::SessionError::Conflict(_)) => Ok(()),
+                    Err(other) => Err(other),
+                }
+            });
+        }
+        {
+            let store = store.clone();
+            let cookie = cookies[7].clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                let mut loaded = store.load_session(cookie).await?.unwrap();
+                loaded.expire_in(Duration::from_secs(600));
+                barrier.wait().await;
+                match store.touch_session(loaded).await {
+                    Ok(_) | Err(saysion::SessionError::Conflict(_)) => Ok(()),
+                    Err(other) => Err(other),
+                }
+            });
+        }
+        {
+            let store = store.clone();
+            let cookie = cookies[8].clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                let loaded = store.load_session(cookie).await?.unwrap();
+                barrier.wait().await;
+                store.destroy_session(loaded).await
+            });
+        }
+        {
+            let store = store.clone();
+            let cookie = cookies[9].clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                let mut loaded = store.load_session(cookie).await?.unwrap();
+                loaded.insert("round", round)?;
+                barrier.wait().await;
+                match store.store_session(loaded).await {
+                    Ok(_) | Err(saysion::SessionError::Conflict(_)) => Ok(()),
+                    Err(other) => Err(other),
+                }
+            });
+        }
+
+        // 2 targeted revocations, 2 selective revocations (one keeping a rotating ID!), 1 bulk
+        // revocation.
+        for target_id in [ids[0].clone(), ids[3].clone()] {
+            let store = store.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                barrier.wait().await;
+                let _ = store
+                    .destroy_principal_session("stress-alice", &target_id)
+                    .await?;
+                Ok(())
+            });
+        }
+        for keep_id in [ids[1].clone(), ids[7].clone()] {
+            let store = store.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                barrier.wait().await;
+                let _ = store
+                    .destroy_principal_except("stress-alice", &keep_id)
+                    .await?;
+                Ok(())
+            });
+        }
+        {
+            let store = store.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                barrier.wait().await;
+                let _ = store.destroy_principal("stress-alice").await?;
+                Ok(())
+            });
+        }
+
+        while let Some(joined) = tasks.join_next().await {
+            joined
+                .expect("stress task panicked")
+                .unwrap_or_else(|err| panic!("round {round} surfaced unexpected backend error (such as unhandled MySQL 1213 deadlock): {err:?}"));
+        }
+
+        // Clean up any rebound survivor before next round.
+        let _ = store.destroy_principal("stress-alice").await.unwrap();
+        let _ = store.destroy_principal("stress-rebound").await.unwrap();
+        assert_eq!(store.count().await.unwrap(), 0);
+    }
+
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}

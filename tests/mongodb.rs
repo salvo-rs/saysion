@@ -263,6 +263,7 @@ enum ProxyUpdateAction {
 
 struct MongoFaultProxy {
     addr: std::net::SocketAddr,
+    base_opts: mongodb::options::ClientOptions,
     hook: std::sync::Arc<std::sync::Mutex<Option<ProxyUpdateAction>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -273,17 +274,17 @@ impl Drop for MongoFaultProxy {
     }
 }
 
-fn parse_upstream_host_port(mongo_url: &str) -> String {
-    let stripped = mongo_url
-        .strip_prefix("mongodb://")
-        .expect("mongodb:// URI");
-    let authority = stripped.split('/').next().unwrap();
-    let host_port = authority.rsplit('@').next().unwrap();
-    let first = host_port.split(',').next().unwrap();
-    if first.contains(':') {
-        first.to_owned()
-    } else {
-        format!("{first}:27017")
+fn upstream_socket_target(opts: &mongodb::options::ClientOptions) -> String {
+    match opts.hosts.first().expect("at least one MongoDB host") {
+        mongodb::options::ServerAddress::Tcp { host, port } => {
+            let port = port.unwrap_or(27017);
+            if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        }
+        other => panic!("expected TCP MongoDB host, got {other:?}"),
     }
 }
 
@@ -323,7 +324,10 @@ impl MongoFaultProxy {
     async fn start(upstream_url: &str) -> Self {
         use tokio::io::AsyncWriteExt as _;
 
-        let upstream_addr = parse_upstream_host_port(upstream_url);
+        let base_opts = mongodb::options::ClientOptions::parse(upstream_url)
+            .await
+            .expect("parse MONGODB_URL");
+        let upstream_addr = upstream_socket_target(&base_opts);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hook: std::sync::Arc<std::sync::Mutex<Option<ProxyUpdateAction>>> =
@@ -401,14 +405,25 @@ impl MongoFaultProxy {
                 }
             }
         });
-        Self { addr, hook, task }
+        Self {
+            addr,
+            base_opts,
+            hook,
+            task,
+        }
     }
 
-    fn uri(&self) -> String {
-        format!(
-            "mongodb://{}/?directConnection=true&retryWrites=false&serverSelectionTimeoutMS=3000",
-            self.addr
-        )
+    fn connect_store(&self, db: &str, collection: &str) -> MongoDbStore {
+        let mut opts = self.base_opts.clone();
+        opts.hosts = vec![mongodb::options::ServerAddress::Tcp {
+            host: self.addr.ip().to_string(),
+            port: Some(self.addr.port()),
+        }];
+        opts.direct_connection = Some(true);
+        opts.retry_writes = Some(false);
+        opts.server_selection_timeout = Some(Duration::from_secs(3));
+        let client = mongodb::Client::with_options(opts).expect("build proxied MongoDB client");
+        MongoDbStore::new(client, db).with_collection(collection)
     }
 
     fn set_hook(&self, action: ProxyUpdateAction) {
@@ -428,10 +443,7 @@ async fn mongodb_interrupted_rotation_preserves_single_identity_invariant() {
         .client
         .database("saysion_test")
         .collection::<Document>(&store.collection);
-    let proxy_store = MongoDbStore::from_uri(&proxy.uri(), "saysion_test")
-        .await
-        .unwrap()
-        .with_collection(&store.collection);
+    let proxy_store = proxy.connect_store("saysion_test", &store.collection);
 
     // 1. Interruption before write reaches MongoDB.
     let mut alice = Session::new();
@@ -544,10 +556,7 @@ async fn mongodb_revocation_and_rotation_interleavings() {
     // 1. destroy_principal vs rotation in both commit orders.
     for rotate_commits_first in [true, false] {
         let store = fresh_store().await;
-        let proxy_store = MongoDbStore::from_uri(&proxy.uri(), "saysion_test")
-            .await
-            .unwrap()
-            .with_collection(&store.collection);
+        let proxy_store = proxy.connect_store("saysion_test", &store.collection);
 
         let mut alice = Session::new();
         alice.set_principal("alice");
@@ -600,10 +609,7 @@ async fn mongodb_revocation_and_rotation_interleavings() {
     for keep_choice in ["sibling", "old_id", "new_id"] {
         for rotate_commits_first in [true, false] {
             let store = fresh_store().await;
-            let proxy_store = MongoDbStore::from_uri(&proxy.uri(), "saysion_test")
-                .await
-                .unwrap()
-                .with_collection(&store.collection);
+            let proxy_store = proxy.connect_store("saysion_test", &store.collection);
 
             let mut alice = Session::new();
             alice.set_principal("alice");
@@ -701,10 +707,7 @@ async fn mongodb_revocation_and_rotation_interleavings() {
     for target_choice in ["old_id", "new_id"] {
         for rotate_commits_first in [true, false] {
             let store = fresh_store().await;
-            let proxy_store = MongoDbStore::from_uri(&proxy.uri(), "saysion_test")
-                .await
-                .unwrap()
-                .with_collection(&store.collection);
+            let proxy_store = proxy.connect_store("saysion_test", &store.collection);
 
             let mut alice = Session::new();
             alice.set_principal("alice");
@@ -774,4 +777,98 @@ async fn mongodb_revocation_and_rotation_interleavings() {
             store.finish().await;
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires MongoDB; exercised by the backend CI job"]
+async fn mongodb_initialize_backfills_legacy_v0_8_0_documents_and_rotates_cleanly() {
+    use mongodb::bson::{Bson, Document, doc};
+
+    let client = mongodb::Client::with_uri_str(url()).await.unwrap();
+    let coll_name = format!("sessions_legacy_upgrade_{:016x}", rand::random::<u64>());
+    let raw_coll = client
+        .database("saysion_test")
+        .collection::<Document>(&coll_name);
+
+    let mut legacy_1 = Session::new();
+    legacy_1.set_principal("alice");
+    legacy_1.insert("device", "desktop").unwrap();
+    let id_1 = legacy_1.id();
+    let json_1 = serde_json::to_string(&legacy_1).unwrap();
+    let cookie_1 = legacy_1.into_cookie_value().unwrap();
+
+    let mut legacy_2 = Session::new();
+    legacy_2.set_principal("alice");
+    legacy_2.insert("device", "tablet").unwrap();
+    let id_2 = legacy_2.id();
+    let json_2 = serde_json::to_string(&legacy_2).unwrap();
+    let cookie_2 = legacy_2.into_cookie_value().unwrap();
+
+    let mut legacy_3 = Session::new();
+    legacy_3.set_principal("bob");
+    let id_3 = legacy_3.id();
+    let json_3 = serde_json::to_string(&legacy_3).unwrap();
+    let cookie_3 = legacy_3.into_cookie_value().unwrap();
+
+    // Seed three `saysion <= 0.8.0` documents (`_id: "<sid>"`, no `session_id`)
+    // BEFORE calling `initialize()`. Without the backfill, building the unique
+    // `{ session_id: 1 }` index would fail with E11000 on `{ session_id: null }`.
+    raw_coll
+        .insert_many([
+            doc! { "_id": &id_1, "expires_at": Bson::Null, "principal": "alice", "session": &json_1 },
+            doc! { "_id": &id_2, "expires_at": Bson::Null, "principal": "alice", "session": &json_2 },
+            doc! { "_id": &id_3, "expires_at": Bson::Null, "principal": "bob", "session": &json_3 },
+        ])
+        .await
+        .unwrap();
+
+    let store = MongoDbStore::new(client.clone(), "saysion_test").with_collection(&coll_name);
+    store.initialize().await.unwrap();
+    store.initialize().await.unwrap();
+
+    assert_eq!(store.list_principal("alice").await.unwrap().len(), 2);
+    assert_eq!(
+        store
+            .load_session(cookie_1.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>("device")
+            .as_deref(),
+        Some("desktop")
+    );
+
+    // Rotate legacy_1: preserves string `_id` while switching `session_id` atomically.
+    let mut rotating = store.load_session(cookie_1.clone()).await.unwrap().unwrap();
+    rotating.regenerate();
+    let rotated_id = rotating.id();
+    let rotated_cookie = store.store_session(rotating).await.unwrap().unwrap();
+    assert!(store.load_session(cookie_1).await.unwrap().is_none());
+    assert!(
+        store
+            .load_session(rotated_cookie.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let raw_rotated = raw_coll
+        .find_one(doc! { "session_id": &rotated_id })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_rotated.get_str("_id").unwrap(), id_1);
+
+    // Selective revocation keeps `rotated_id` and revokes `id_2`, leaving Bob intact.
+    assert_eq!(
+        store
+            .destroy_principal_except("alice", &rotated_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store.load_session(rotated_cookie).await.unwrap().is_some());
+    assert!(store.load_session(cookie_2).await.unwrap().is_none());
+    assert!(store.load_session(cookie_3).await.unwrap().is_some());
+
+    raw_coll.drop().await.unwrap();
 }

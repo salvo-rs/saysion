@@ -154,9 +154,10 @@ async fn main() -> saysion::Result {
 ```
 
 官方 `mongodb` 驱动内部维护连接池,因此 `MongoDbStore` 可以直接克隆
-共享。每条文档保留不可变的物理 `_id`（`ObjectId`），并在唯一索引字段
-`session_id` 中保存会话令牌哈希。调用 `initialize()` 会创建 `session_id`
-唯一索引、`expires_at` TTL 索引（供 MongoDB 自动清理过期会话）以及
+共享。每条文档保留不可变的物理 `_id`（新建文档使用 `ObjectId`），并在唯一索引字段
+`session_id` 中保存会话令牌哈希。调用 `initialize()` 会先为既有
+`saysion <= 0.8.0` 字符串 `_id` 文档幂等回填 `session_id`，随后创建
+`session_id` 唯一索引、`expires_at` TTL 索引（供 MongoDB 自动清理过期会话）以及
 `principal` 稀疏索引。
 
 会话查找始终读取主节点，覆盖共享 Client 的读偏好，避免从延迟副本重新加载

@@ -190,10 +190,12 @@ async fn main() -> saysion::Result {
 
 The official `mongodb` driver maintains a connection pool internally,
 so a single `MongoDbStore` can be cloned and shared. Each document stores an
-immutable MongoDB `_id` (`ObjectId`) alongside a uniquely indexed `session_id`
-field holding the hashed session token. Calling `initialize()` creates the
-unique `session_id` index, a TTL index on `expires_at` so MongoDB purges
-expired sessions automatically, and a sparse index on `principal`.
+immutable MongoDB `_id` (`ObjectId` for newly inserted documents) alongside a
+uniquely indexed `session_id` field holding the hashed session token. Calling
+`initialize()` backfills `session_id` onto any existing `saysion <= 0.8.0`
+string-`_id` documents, then creates the unique `session_id` index, a TTL index
+on `expires_at` so MongoDB purges expired sessions automatically, and a sparse
+index on `principal`.
 
 Session lookups always use the primary, overriding a shared client's read
 preference to avoid reloading a revoked session from a lagging secondary. Other

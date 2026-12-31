@@ -243,7 +243,19 @@ fn matches_filter(doc: &Document, filter: &Document) -> bool {
                 }
             }
             Bson::Document(op_doc) => {
-                if let Ok(ne_val) = op_doc.get_str("$ne") {
+                if let Ok(exists) = op_doc.get_bool("$exists") {
+                    if doc.contains_key(key) != exists {
+                        return false;
+                    }
+                } else if let Ok(expected_type) = op_doc.get_str("$type") {
+                    let matches_type = match expected_type {
+                        "string" => matches!(doc.get(key), Some(Bson::String(_))),
+                        other => panic!("unsupported $type in mock: {other}"),
+                    };
+                    if !matches_type {
+                        return false;
+                    }
+                } else if let Ok(ne_val) = op_doc.get_str("$ne") {
                     if doc.get_str(key).ok() == Some(ne_val) {
                         return false;
                     }
@@ -295,14 +307,45 @@ fn apply_replace_or_update(state: &mut MockState, q: &Document, u: &Document) ->
                 ],
             };
         }
-        let existing_oid = state.docs[idx]
-            .get_object_id("_id")
-            .unwrap_or_else(|_| ObjectId::new());
+        let existing_id = state.docs[idx]
+            .get("_id")
+            .cloned()
+            .unwrap_or_else(|| Bson::ObjectId(ObjectId::new()));
         let mut replacement = u.clone();
-        replacement.insert("_id", existing_oid);
+        replacement.insert("_id", existing_id);
         state.docs[idx] = replacement;
         doc! { "ok": 1.0, "n": 1_i32, "nModified": 1_i32 }
     }
+}
+
+fn apply_pipeline_update_many(state: &mut MockState, q: &Document, stages: &[Bson]) -> Document {
+    let mut matched = 0_i32;
+    let mut modified = 0_i32;
+    for doc_item in &mut state.docs {
+        if !matches_filter(doc_item, q) {
+            continue;
+        }
+        matched += 1;
+        for stage in stages {
+            let set_doc = stage
+                .as_document()
+                .and_then(|d| d.get_document("$set").ok())
+                .expect("pipeline $set stage");
+            for (k, v) in set_doc {
+                let resolved = match v {
+                    Bson::String(expr) if expr.starts_with('$') => {
+                        doc_item.get(&expr[1..]).cloned().unwrap_or(Bson::Null)
+                    }
+                    other => other.clone(),
+                };
+                if doc_item.get(k) != Some(&resolved) {
+                    doc_item.insert(k.clone(), resolved);
+                    modified += 1;
+                }
+            }
+        }
+    }
+    doc! { "ok": 1.0, "n": matched, "nModified": modified }
 }
 
 async fn handle_command(state: &Arc<Mutex<MockState>>, command: Document) -> Option<Document> {
@@ -324,7 +367,27 @@ async fn handle_command(state: &Arc<Mutex<MockState>>, command: Document) -> Opt
             let indexes = command.get_array("indexes").unwrap();
             let mut guard = state.lock().unwrap();
             for item in indexes {
-                guard.indexes.push(item.as_document().unwrap().clone());
+                let idx_doc = item.as_document().unwrap();
+                if idx_doc.get_bool("unique").ok() == Some(true)
+                    && idx_doc.get_document("key").ok() == Some(&doc! { "session_id": 1 })
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    for existing in &guard.docs {
+                        let key_val = existing
+                            .get("session_id")
+                            .map(|b| b.to_string())
+                            .unwrap_or_else(|| "null".to_owned());
+                        if !seen.insert(key_val) {
+                            return Some(doc! {
+                                "ok": 0.0,
+                                "code": 11000_i32,
+                                "codeName": "DuplicateKey",
+                                "errmsg": "E11000 duplicate key error collection: index: session_id_1 dup key: { session_id: null }",
+                            });
+                        }
+                    }
+                }
+                guard.indexes.push(idx_doc.clone());
             }
             Some(doc! {
                 "ok": 1.0,
@@ -367,6 +430,10 @@ async fn handle_command(state: &Arc<Mutex<MockState>>, command: Document) -> Opt
             assert_eq!(updates.len(), 1);
             let spec = updates[0].as_document().unwrap();
             let q = spec.get_document("q").unwrap().clone();
+            if let Ok(pipeline) = spec.get_array("u") {
+                let mut guard = state.lock().unwrap();
+                return Some(apply_pipeline_update_many(&mut guard, &q, pipeline));
+            }
             let u = spec.get_document("u").unwrap().clone();
             let is_replace = !u.keys().any(|k| k.starts_with('$'));
 
@@ -556,6 +623,101 @@ async fn initialize_creates_unique_session_id_ttl_and_sparse_principal_indexes()
         idx.get_document("key").ok() == Some(&doc! { "principal": 1 })
             && idx.get_bool("sparse").ok() == Some(true)
     }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn initialize_backfills_legacy_v0_8_0_string_id_documents_before_unique_index()
+-> saysion::Result {
+    let server = MockMongoServer::start().await?;
+    let store = server.connect_store("legacy_sessions", false).await;
+
+    let mut legacy_a = Session::new();
+    legacy_a.set_principal("alice");
+    legacy_a.insert("device", "laptop")?;
+    let id_a = legacy_a.id();
+    let json_a = serde_json::to_string(&legacy_a)?;
+    let cookie_a = legacy_a.into_cookie_value().unwrap();
+
+    let mut legacy_b = Session::new();
+    legacy_b.set_principal("alice");
+    legacy_b.insert("device", "phone")?;
+    let id_b = legacy_b.id();
+    let json_b = serde_json::to_string(&legacy_b)?;
+    let cookie_b = legacy_b.into_cookie_value().unwrap();
+
+    let mut legacy_c = Session::new();
+    legacy_c.set_principal("bob");
+    let id_c = legacy_c.id();
+    let json_c = serde_json::to_string(&legacy_c)?;
+    let cookie_c = legacy_c.into_cookie_value().unwrap();
+
+    // Seed three `saysion <= 0.8.0` documents (`_id: "<sid>"`, no `session_id` field).
+    {
+        let mut guard = server.state.lock().unwrap();
+        for (sid, principal, json) in [
+            (&id_a, "alice", &json_a),
+            (&id_b, "alice", &json_b),
+            (&id_c, "bob", &json_c),
+        ] {
+            guard.docs.push(doc! {
+                "_id": sid,
+                "expires_at": Bson::Null,
+                "principal": principal,
+                "session": json,
+            });
+        }
+    }
+
+    // Calling initialize() twice must backfill `session_id` before building the
+    // non-sparse unique `{ session_id: 1 }` index and remain idempotent.
+    store.initialize().await?;
+    store.initialize().await?;
+
+    assert_eq!(
+        store
+            .load_session(cookie_a.clone())
+            .await?
+            .unwrap()
+            .get::<String>("device")
+            .as_deref(),
+        Some("laptop")
+    );
+    assert_eq!(store.list_principal("alice").await?.len(), 2);
+
+    // Rotating a backfilled legacy document preserves its string `_id` while
+    // atomically updating `session_id`.
+    let mut rotating_a = store.load_session(cookie_a.clone()).await?.unwrap();
+    rotating_a.regenerate();
+    let rotated_a_id = rotating_a.id();
+    let rotated_a_cookie = store.store_session(rotating_a).await?.unwrap();
+    assert!(store.load_session(cookie_a).await?.is_none());
+    assert!(
+        store
+            .load_session(rotated_a_cookie.clone())
+            .await?
+            .is_some()
+    );
+    {
+        let guard = server.state.lock().unwrap();
+        let doc_a = guard
+            .docs
+            .iter()
+            .find(|d| d.get_str("session_id").ok() == Some(rotated_a_id.as_str()))
+            .expect("rotated legacy document");
+        assert_eq!(doc_a.get_str("_id").unwrap(), id_a);
+    }
+
+    // Selective revocation keeps `rotated_a_id` and removes `id_b`, leaving Bob intact.
+    assert_eq!(
+        store
+            .destroy_principal_except("alice", &rotated_a_id)
+            .await?,
+        1
+    );
+    assert!(store.load_session(rotated_a_cookie).await?.is_some());
+    assert!(store.load_session(cookie_b).await?.is_none());
+    assert!(store.load_session(cookie_c).await?.is_some());
     Ok(())
 }
 

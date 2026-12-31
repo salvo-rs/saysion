@@ -185,10 +185,18 @@ impl MongoDbStore {
         &self.collection
     }
 
-    /// Create a unique index on `session_id`, a TTL index on `expires_at`, and
-    /// a sparse index on `principal`. Idempotent — safe to call on every
-    /// startup.
+    /// Backfill any legacy `saysion <= 0.8.0` documents (`_id: "<session_id>"`
+    /// without `session_id`), then create a unique index on `session_id`, a TTL
+    /// index on `expires_at`, and a sparse index on `principal`. Idempotent —
+    /// safe to call on every startup.
     pub async fn initialize(&self) -> Result {
+        self.database
+            .collection::<mongodb::bson::Document>(self.collection.name())
+            .update_many(
+                doc! { "session_id": { "$exists": false }, "_id": { "$type": "string" } },
+                vec![doc! { "$set": { "session_id": "$_id" } }],
+            )
+            .await?;
         let session_id_model = IndexModel::builder()
             .keys(doc! { "session_id": 1 })
             .options(IndexOptions::builder().unique(true).build())
