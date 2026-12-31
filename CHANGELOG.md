@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1 — 2026-12-31
+
+- Add active session counts, principal session listing and selective revocation. (#92, #93)
+- Guard sliding expiry and cookie lifetimes, skip unnecessary deletes and reduce Redis decoding. (#91)
+
 ## 0.8.0 — 2026-12-27
 
 ### Breaking changes

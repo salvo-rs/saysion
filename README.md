@@ -28,7 +28,7 @@
 
 ## Installation
 
-Saysion **0.8.0** requires **Rust 1.95 or newer**. Version 0.2.0 does not contain
+Saysion **0.8.1** requires **Rust 1.95 or newer**. Version 0.2.0 does not contain
 `SignedCookieStore`, `SessionConflict`, or the new persistence guarantees.
 
 Middleware and application code must use compatible saysion dependencies.
