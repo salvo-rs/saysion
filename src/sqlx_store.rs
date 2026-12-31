@@ -278,9 +278,9 @@ macro_rules! impl_sqlx_session_store {
             /// Delete all sessions bound to `principal`, returning the number of
             /// rows removed.
             ///
-            /// On PostgreSQL, this briefly blocks writes to the session table
-            /// so in-flight identity rotations cannot escape revocation.
-            /// Ordinary reads remain available.
+            /// On PostgreSQL (`LOCK TABLE`) and MySQL/InnoDB (record-locked
+            /// `READ COMMITTED` coordination), in-flight identity rotations
+            /// cannot escape revocation while ordinary reads remain available.
             pub async fn destroy_principal(&self, principal: &str) -> crate::Result<u64> {
                 impl_sqlx_session_store!(@revoke $revocation_mode, self, principal)
             }
@@ -289,9 +289,10 @@ macro_rules! impl_sqlx_session_store {
             /// whose `id` equals `keep_id`, returning the number of rows
             /// removed.
             ///
-            /// On PostgreSQL, this briefly blocks writes to the session table
-            /// so in-flight identity rotations of sibling sessions cannot
-            /// escape revocation. Ordinary reads remain available.
+            /// On PostgreSQL (`LOCK TABLE`) and MySQL/InnoDB (record-locked
+            /// `READ COMMITTED` coordination), in-flight identity rotations of
+            /// sibling sessions cannot escape revocation while ordinary reads
+            /// remain available.
             pub async fn destroy_principal_except(
                 &self,
                 principal: &str,
@@ -540,13 +541,6 @@ macro_rules! impl_sqlx_session_store {
         tx.commit().await?;
         Ok(removed)
     }};
-    (@revoke direct, $self:ident, $principal:ident) => {
-        Ok(sqlx::query(AssertSqlSafe($self.sql.delete_by_principal.as_str()))
-            .bind($principal)
-            .execute(&$self.pool)
-            .await?
-            .rows_affected())
-    };
     (@revoke_except postgres, $self:ident, $principal:ident, $keep_id:ident) => {{
         let mut tx = $self.pool.begin().await?;
         sqlx::query(AssertSqlSafe(format!(
@@ -565,7 +559,14 @@ macro_rules! impl_sqlx_session_store {
         tx.commit().await?;
         Ok(removed)
     }};
-    (@revoke_except direct, $self:ident, $principal:ident, $keep_id:ident) => {
+    (@revoke sqlite, $self:ident, $principal:ident) => {
+        Ok(sqlx::query(AssertSqlSafe($self.sql.delete_by_principal.as_str()))
+            .bind($principal)
+            .execute(&$self.pool)
+            .await?
+            .rows_affected())
+    };
+    (@revoke_except sqlite, $self:ident, $principal:ident, $keep_id:ident) => {
         Ok(
             sqlx::query(AssertSqlSafe($self.sql.delete_by_principal_except.as_str()))
                 .bind($principal)
@@ -575,11 +576,11 @@ macro_rules! impl_sqlx_session_store {
                 .rows_affected(),
         )
     };
-    (@revoke sqlite, $self:ident, $principal:ident) => {
-        impl_sqlx_session_store!(@revoke direct, $self, $principal)
+    (@revoke mysql, $self:ident, $principal:ident) => {
+        revoke_principal_mysql(&$self.pool, &$self.sql, $principal).await
     };
-    (@revoke_except sqlite, $self:ident, $principal:ident, $keep_id:ident) => {
-        impl_sqlx_session_store!(@revoke_except direct, $self, $principal, $keep_id)
+    (@revoke_except mysql, $self:ident, $principal:ident, $keep_id:ident) => {
+        revoke_principal_except_mysql(&$self.pool, &$self.sql, $principal, $keep_id).await
     };
     (@revoke_one postgres, $self:ident, $principal:ident, $session_id:ident) => {{
         let now = Timestamp::now();
@@ -620,33 +621,9 @@ macro_rules! impl_sqlx_session_store {
         tx.commit().await?;
         Ok(deleted)
     }};
-    (@revoke_one direct, $self:ident, $principal:ident, $session_id:ident) => {{
-        let now = Timestamp::now();
-        let mut tx = $self.pool.begin().await?;
-        let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(
-            $self.sql.select_principal_session_for_delete.as_str(),
-        ))
-        .bind($session_id)
-        .bind($principal)
-        .bind(unix_seconds(now))
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((json,)) = row else {
-            return Ok(false);
-        };
-        if !inspect_principal_session_for_delete(&json, $session_id, $principal, now)? {
-            return Ok(false);
-        }
-        let deleted = sqlx::query(AssertSqlSafe($self.sql.delete_principal_session.as_str()))
-            .bind($session_id)
-            .bind($principal)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            == 1;
-        tx.commit().await?;
-        Ok(deleted)
-    }};
+    (@revoke_one mysql, $self:ident, $principal:ident, $session_id:ident) => {
+        revoke_principal_session_mysql(&$self.pool, &$self.sql, $principal, $session_id).await
+    };
     (@revoke_one sqlite, $self:ident, $principal:ident, $session_id:ident) => {{
         let now = Timestamp::now();
         let mut conn = $self.pool.acquire().await?;
@@ -1562,13 +1539,218 @@ mod mysql {
         })
     }
 
+    /// Detaches a pooled MySQL connection if dropped after issuing a one-shot
+    /// `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` before `BEGIN` has
+    /// consumed that setting on the server, preventing cancellation or setup
+    /// errors from returning a connection with a pending transaction-isolation
+    /// override to the pool.
+    struct MysqlReadCommittedConn {
+        conn: Option<sqlx::pool::PoolConnection<sqlx::MySql>>,
+        armed: bool,
+    }
+
+    impl MysqlReadCommittedConn {
+        fn new(conn: sqlx::pool::PoolConnection<sqlx::MySql>) -> Self {
+            Self {
+                conn: Some(conn),
+                armed: true,
+            }
+        }
+
+        fn conn_mut(&mut self) -> &mut sqlx::MySqlConnection {
+            self.conn.as_mut().expect("pooled MySQL connection active")
+        }
+
+        async fn begin(
+            &mut self,
+        ) -> std::result::Result<sqlx::Transaction<'_, sqlx::MySql>, sqlx::Error> {
+            use sqlx::Acquire as _;
+
+            let conn = self.conn.as_mut().expect("pooled MySQL connection active");
+            let tx = conn.begin().await?;
+            // Once BEGIN succeeds, MySQL binds the one-shot isolation override
+            // to this transaction; COMMIT or ROLLBACK automatically restores
+            // the connection's SESSION isolation level.
+            self.armed = false;
+            Ok(tx)
+        }
+    }
+
+    impl Drop for MysqlReadCommittedConn {
+        fn drop(&mut self) {
+            if self.armed
+                && let Some(conn) = self.conn.take()
+            {
+                let _ = conn.detach();
+            }
+        }
+    }
+
+    async fn begin_read_committed(
+        pool: &MySqlPool,
+    ) -> std::result::Result<MysqlReadCommittedConn, sqlx::Error> {
+        let mut guard = MysqlReadCommittedConn::new(pool.acquire().await?);
+        sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(guard.conn_mut())
+            .await?;
+        Ok(guard)
+    }
+
+    fn is_mysql_deadlock(error: &sqlx::Error) -> bool {
+        error
+            .as_database_error()
+            .and_then(|db| db.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+            .is_some_and(|mysql| mysql.number() == 1213)
+    }
+
+    async fn revoke_principal_mysql(
+        pool: &MySqlPool,
+        sql: &PrebuiltSql,
+        principal: &str,
+    ) -> Result<u64> {
+        let lock_sql = format!(
+            "SELECT id FROM {} WHERE principal = ? FOR UPDATE",
+            sql.table
+        );
+        let check_sql = format!("SELECT 1 FROM {} WHERE principal = ? LIMIT 1", sql.table);
+        let mut attempts = 0_u8;
+        loop {
+            let attempt: std::result::Result<u64, sqlx::Error> = async {
+                let mut rc_conn = begin_read_committed(pool).await?;
+                let mut tx = rc_conn.begin().await?;
+                let mut total_removed = 0_u64;
+                loop {
+                    let _: Vec<(String,)> = sqlx::query_as(AssertSqlSafe(lock_sql.as_str()))
+                        .bind(principal)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                    total_removed += sqlx::query(AssertSqlSafe(sql.delete_by_principal.as_str()))
+                        .bind(principal)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                    let remaining: Option<(i32,)> =
+                        sqlx::query_as(AssertSqlSafe(check_sql.as_str()))
+                            .bind(principal)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    if remaining.is_none() {
+                        break;
+                    }
+                }
+                tx.commit().await?;
+                Ok(total_removed)
+            }
+            .await;
+            match attempt {
+                Ok(removed) => return Ok(removed),
+                Err(error) if is_mysql_deadlock(&error) && attempts < 3 => {
+                    attempts += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    async fn revoke_principal_except_mysql(
+        pool: &MySqlPool,
+        sql: &PrebuiltSql,
+        principal: &str,
+        keep_id: &str,
+    ) -> Result<u64> {
+        let lock_sql = format!(
+            "SELECT id FROM {} WHERE principal = ? FOR UPDATE",
+            sql.table
+        );
+        let check_sql = format!(
+            "SELECT 1 FROM {} WHERE principal = ? AND id <> ? LIMIT 1",
+            sql.table
+        );
+        let mut attempts = 0_u8;
+        loop {
+            let attempt: std::result::Result<u64, sqlx::Error> = async {
+                let mut rc_conn = begin_read_committed(pool).await?;
+                let mut tx = rc_conn.begin().await?;
+                let mut total_removed = 0_u64;
+                loop {
+                    let _: Vec<(String,)> = sqlx::query_as(AssertSqlSafe(lock_sql.as_str()))
+                        .bind(principal)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                    total_removed +=
+                        sqlx::query(AssertSqlSafe(sql.delete_by_principal_except.as_str()))
+                            .bind(principal)
+                            .bind(keep_id)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected();
+                    let remaining: Option<(i32,)> =
+                        sqlx::query_as(AssertSqlSafe(check_sql.as_str()))
+                            .bind(principal)
+                            .bind(keep_id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    if remaining.is_none() {
+                        break;
+                    }
+                }
+                tx.commit().await?;
+                Ok(total_removed)
+            }
+            .await;
+            match attempt {
+                Ok(removed) => return Ok(removed),
+                Err(error) if is_mysql_deadlock(&error) && attempts < 3 => {
+                    attempts += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    async fn revoke_principal_session_mysql(
+        pool: &MySqlPool,
+        sql: &PrebuiltSql,
+        principal: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        let now = Timestamp::now();
+        let mut rc_conn = begin_read_committed(pool).await?;
+        let mut tx = rc_conn.begin().await?;
+        let row: Option<(String,)> = sqlx::query_as(AssertSqlSafe(
+            sql.select_principal_session_for_delete.as_str(),
+        ))
+        .bind(session_id)
+        .bind(principal)
+        .bind(unix_seconds(now))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((json,)) = row else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        if !inspect_principal_session_for_delete(&json, session_id, principal, now)? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let deleted = sqlx::query(AssertSqlSafe(sql.delete_principal_session.as_str()))
+            .bind(session_id)
+            .bind(principal)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     impl_sqlx_session_store!(
         store_doc: "MySQL/MariaDB-backed session store.",
         name: SqlxMySqlStore,
         pool: MySqlPool,
         max_json_bytes: Some(MAX_SESSION_JSON_BYTES),
         touch_mode: positional_mysql,
-        revocation_mode: direct
+        revocation_mode: mysql
     );
 
     impl SqlxMySqlStore {

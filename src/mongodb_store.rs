@@ -14,7 +14,7 @@ use crate::{
 
 const DEFAULT_COLLECTION: &str = "saysion_sessions";
 
-fn insert_error(error: mongodb::error::Error) -> crate::SessionError {
+fn write_error(error: mongodb::error::Error) -> crate::SessionError {
     use mongodb::error::{ErrorKind, WriteFailure};
     match error.kind.as_ref() {
         ErrorKind::Write(WriteFailure::WriteError(write)) if write.code == 11000 => {
@@ -49,7 +49,7 @@ fn active_filter(now: &jiff::Timestamp) -> mongodb::bson::Document {
 
 fn lookup_filter(id: &str, now: &jiff::Timestamp) -> mongodb::bson::Document {
     doc! {
-        "_id": id,
+        "session_id": id,
         "$or": [
             { "expires_at": null },
             { "expires_at": { "$gte": cutoff_datetime(now) } },
@@ -73,7 +73,7 @@ fn principal_session_filter(
     now: &jiff::Timestamp,
 ) -> mongodb::bson::Document {
     doc! {
-        "_id": session_id,
+        "session_id": session_id,
         "principal": principal,
         "$or": [
             { "expires_at": null },
@@ -87,6 +87,14 @@ fn principal_session_filter(
 /// The official `mongodb` driver maintains its own connection pool
 /// internally, so a single [`Client`] (and therefore a single
 /// `MongoDbStore`) can be cloned cheaply and shared between tasks.
+///
+/// Each stored document uses an immutable MongoDB `_id` (`ObjectId`) and a
+/// uniquely indexed `session_id` field holding the hashed session token.
+/// Identity rotation (`Session::regenerate`) therefore mutates `session_id` in
+/// place with a single atomic document replacement (`replace_one`), avoiding
+/// multi-document transactions, two-document windows, or orphaned replacement
+/// records even on standalone deployments or interrupted network writes.
+///
 /// Session lookups always read from the primary, even when the client prefers
 /// secondaries, avoiding authentication from a lagging secondary after revocation.
 /// The client's read and write concerns still govern visibility and failover
@@ -116,8 +124,7 @@ struct TouchedExpiry {
 
 #[derive(Serialize, Deserialize)]
 struct SessionDoc {
-    #[serde(rename = "_id")]
-    id: String,
+    session_id: String,
     expires_at: Option<BsonDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     principal: Option<String>,
@@ -128,6 +135,11 @@ struct SessionDoc {
 
 fn decode_session_doc(doc: &SessionDoc, cookie_value: &str) -> Result<Option<Session>> {
     let mut parsed = serde_json::from_str::<Session>(&doc.session)?;
+    if parsed.id() != doc.session_id {
+        return Err(crate::SessionError::invalid_token(
+            "stored session ID does not match record key",
+        ));
+    }
     if let Some(touched) = &doc.touched {
         parsed.set_expiry_for_load(touched.expiry);
     }
@@ -136,7 +148,7 @@ fn decode_session_doc(doc: &SessionDoc, cookie_value: &str) -> Result<Option<Ses
 
 fn decode_snapshot_doc(doc: &SessionDoc) -> Result<SessionSnapshot> {
     let mut snapshot = SessionSnapshot::from_json(&doc.session)?;
-    if snapshot.id() != doc.id {
+    if snapshot.id() != doc.session_id {
         return Err(crate::SessionError::invalid_token(
             "stored session ID does not match record key",
         ));
@@ -173,9 +185,14 @@ impl MongoDbStore {
         &self.collection
     }
 
-    /// Create a TTL index on `expires_at` and a sparse index on `principal`.
-    /// Idempotent — safe to call on every startup.
+    /// Create a unique index on `session_id`, a TTL index on `expires_at`, and
+    /// a sparse index on `principal`. Idempotent — safe to call on every
+    /// startup.
     pub async fn initialize(&self) -> Result {
+        let session_id_model = IndexModel::builder()
+            .keys(doc! { "session_id": 1 })
+            .options(IndexOptions::builder().unique(true).build())
+            .build();
         let ttl_model = IndexModel::builder()
             .keys(doc! { "expires_at": 1 })
             .options(
@@ -189,7 +206,7 @@ impl MongoDbStore {
             .options(IndexOptions::builder().sparse(true).build())
             .build();
         self.coll()
-            .create_indexes([ttl_model, principal_model])
+            .create_indexes([session_id_model, ttl_model, principal_model])
             .await?;
         Ok(())
     }
@@ -205,11 +222,12 @@ impl MongoDbStore {
     }
 
     /// Destroy all stored sessions bound to `principal` except the document
-    /// whose `_id` equals `keep_id`, returning the number of deleted documents.
+    /// whose `session_id` equals `keep_id`, returning the number of deleted
+    /// documents.
     pub async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
         Ok(self
             .coll()
-            .delete_many(doc! { "principal": principal, "_id": { "$ne": keep_id } })
+            .delete_many(doc! { "principal": principal, "session_id": { "$ne": keep_id } })
             .await?
             .deleted_count)
     }
@@ -238,8 +256,8 @@ impl MongoDbStore {
         Ok(snapshots)
     }
 
-    /// Atomically delete the session document `_id == session_id` only if it
-    /// currently exists, is not expired, and is bound to `principal`.
+    /// Atomically delete the session document `session_id == session_id` only
+    /// if it currently exists, is not expired, and is bound to `principal`.
     pub async fn destroy_principal_session(
         &self,
         principal: &str,
@@ -328,57 +346,35 @@ impl MongoDbStore {
         let id = captured.id;
         let expires_at = captured.expiry.as_ref().map(expiry_datetime);
         let doc_value = SessionDoc {
-            id: id.clone(),
+            session_id: id.clone(),
             expires_at,
             principal: captured.principal,
             session: captured.json,
             touched: None,
         };
         let revision = captured.revision;
-        if let Some(old_id) = origin.as_deref().filter(|old_id| *old_id != id) {
-            // Standalone MongoDB has no multi-document transactions. Insert the
-            // replacement before deleting the source so concurrent
-            // `destroy_principal` never observes a gap where neither document
-            // exists; if the source was already revoked or rotated, clean up
-            // the replacement and report a conflict.
+        if let Some(source_id) = origin.as_deref() {
+            // Atomically update or rotate in place by mutating `session_id` on
+            // the single physical document (`_id` remains immutable), so even
+            // standalone MongoDB deployments never expose a two-document window
+            // or leave an orphaned replacement if cancelled or interrupted.
+            let result = self
+                .coll()
+                .replace_one(doc! { "session_id": source_id }, &doc_value)
+                .await
+                .map_err(write_error)?;
+            if result.matched_count != 1 {
+                return Err(crate::SessionConflict.into());
+            }
+        } else {
             self.coll()
                 .insert_one(&doc_value)
                 .await
-                .map_err(insert_error)?;
-            let failure = match self.coll().delete_one(doc! { "_id": old_id }).await {
-                Ok(result) if result.deleted_count == 1 => None,
-                Ok(_) => Some(crate::SessionConflict.into()),
-                Err(error) => Some(error.into()),
-            };
-            if let Some(error) = failure {
-                if self.coll().delete_one(doc! { "_id": &id }).await.is_err() {
-                    // Preserve the original error without logging either
-                    // document ID or the driver's potentially sensitive error.
-                    tracing::warn!(
-                        "MongoDB session rotation could not confirm replacement cleanup"
-                    );
-                }
-                return Err(error);
-            }
-        } else {
-            if origin.is_some() {
-                let result = self
-                    .coll()
-                    .replace_one(doc! { "_id": &id }, &doc_value)
-                    .await?;
-                if result.matched_count != 1 {
-                    return Err(crate::SessionConflict.into());
-                }
-            } else {
-                self.coll()
-                    .insert_one(&doc_value)
-                    .await
-                    .map_err(insert_error)?;
-            }
+                .map_err(write_error)?;
         }
         if let Err(error) = write.finish() {
             write.require_cleanup();
-            self.coll().delete_one(doc! { "_id": &id }).await?;
+            self.coll().delete_one(doc! { "session_id": &id }).await?;
             write.confirm_removed();
             return Err(error);
         }
@@ -410,7 +406,7 @@ impl MongoDbStore {
         }
         if let Err(error) = write.finish() {
             write.require_cleanup();
-            self.coll().delete_one(doc! { "_id": &id }).await?;
+            self.coll().delete_one(doc! { "session_id": &id }).await?;
             write.confirm_removed();
             return Err(error);
         }
@@ -424,7 +420,7 @@ impl MongoDbStore {
             return Ok(());
         }
         self.coll()
-            .delete_one(doc! { "_id": deletion.id() })
+            .delete_one(doc! { "session_id": deletion.id() })
             .await?;
         Ok(())
     }
@@ -504,7 +500,7 @@ mod tests {
             }
         }
         let filter = lookup_filter("session-id", &jiff::Timestamp::UNIX_EPOCH);
-        assert_eq!(filter.get_str("_id").unwrap(), "session-id");
+        assert_eq!(filter.get_str("session_id").unwrap(), "session-id");
         assert!(filter.get_array("$or").is_ok());
 
         let active = active_filter(&jiff::Timestamp::UNIX_EPOCH);
@@ -531,7 +527,7 @@ mod tests {
         assert_eq!(
             principal_session_filter("user:alice", "sid-1", &jiff::Timestamp::UNIX_EPOCH),
             doc! {
-                "_id": "sid-1",
+                "session_id": "sid-1",
                 "principal": "user:alice",
                 "$or": [
                     { "expires_at": null },
@@ -553,7 +549,7 @@ mod tests {
 
         let extended = jiff::Timestamp::now() + jiff::SignedDuration::from_millis(300_123);
         let touched_some = SessionDoc {
-            id: id.clone(),
+            session_id: id.clone(),
             expires_at: Some(expiry_datetime(&extended)),
             principal: None,
             session: json.clone(),
@@ -570,7 +566,7 @@ mod tests {
         assert!(!loaded.data_changed());
 
         let touched_none = SessionDoc {
-            id,
+            session_id: id,
             expires_at: None,
             principal: None,
             session: json,
@@ -598,12 +594,13 @@ mod tests {
         assert_eq!(snap_none.get::<u128>("big"), Some(u128::MAX));
 
         let misbound = SessionDoc {
-            id: "different-doc-id".to_owned(),
+            session_id: "different-doc-id".to_owned(),
             expires_at: None,
             principal: None,
             session: touched_none.session,
             touched: None,
         };
+        assert!(decode_session_doc(&misbound, &cookie).is_err());
         assert!(decode_snapshot_doc(&misbound).is_err());
         Ok(())
     }

@@ -235,7 +235,7 @@ async fn count_active_and_destroy_principal_except_emit_expected_mongodb_command
         .expect("delete specification");
     assert_eq!(
         spec.get_document("q").unwrap(),
-        &doc! { "principal": "user:alice", "_id": { "$ne": "keep-session-id" } }
+        &doc! { "principal": "user:alice", "session_id": { "$ne": "keep-session-id" } }
     );
     assert_eq!(
         spec.get_i32("limit")

@@ -481,3 +481,668 @@ async fn pg_reuses_indexes_with_compatible_cleanup_keys() {
     }
     pool.close().await;
 }
+
+fn rotate_with_audit_cookie(loaded: Session) -> (Session, String, String) {
+    let mut saver = loaded.clone();
+    saver.regenerate();
+    let new_id = saver.id();
+    let new_cookie = loaded
+        .into_cookie_value()
+        .expect("regenerated cookie captured on lineage");
+    assert_eq!(Session::id_from_cookie_value(&new_cookie).unwrap(), new_id);
+    saver.set_cookie_value(new_cookie.clone());
+    (saver, new_id, new_cookie)
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; exercised by the backend CI job"]
+async fn pg_destroy_principal_except_interleaves_with_rotation_in_both_orders() {
+    for keep_choice in ["sibling", "old_id", "new_id"] {
+        for rotation_first in [true, false] {
+            let store = fresh_store().await;
+            let mut alice = Session::new();
+            alice.set_principal("alice");
+            let old_id = alice.id();
+            let old_cookie = store.store_session(alice).await.unwrap().unwrap();
+
+            let mut sibling = Session::new();
+            sibling.set_principal("alice");
+            let sibling_id = sibling.id();
+            let sibling_cookie = store.store_session(sibling).await.unwrap().unwrap();
+
+            let (rotating, new_id, new_cookie) = rotate_with_audit_cookie(
+                store
+                    .load_session(old_cookie.clone())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            let keep_id = match keep_choice {
+                "sibling" => sibling_id.clone(),
+                "old_id" => old_id.clone(),
+                "new_id" => new_id.clone(),
+                _ => unreachable!(),
+            };
+
+            let lock_key = rand::random::<i64>();
+            let function = format!("{}_exc_gate", store.table);
+            sqlx::query(AssertSqlSafe(format!(
+                "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN PERFORM pg_advisory_xact_lock({lock_key}); RETURN OLD; END $$"
+            )))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            sqlx::query(AssertSqlSafe(format!(
+                "CREATE TRIGGER exc_revocation_gate AFTER DELETE ON {} \
+                 FOR EACH ROW EXECUTE FUNCTION {function}()",
+                store.table
+            )))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+            let mut gate = store.pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(lock_key)
+                .execute(&mut *gate)
+                .await
+                .unwrap();
+
+            let rot_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url())
+                .await
+                .unwrap();
+            let rev_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url())
+                .await
+                .unwrap();
+            let rot_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&rot_pool)
+                .await
+                .unwrap();
+            let rev_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&rev_pool)
+                .await
+                .unwrap();
+
+            let rot_store = SqlxPostgresStore::new(rot_pool.clone())
+                .with_table(AssertSqlSafe(store.table.as_str()));
+            let rev_store = SqlxPostgresStore::new(rev_pool.clone())
+                .with_table(AssertSqlSafe(format!("\"{}\"", store.table)));
+
+            let keep_for_task = keep_id.clone();
+            let rotate = async move { rot_store.store_session(rotating).await };
+            let revoke = async move {
+                rev_store
+                    .destroy_principal_except("alice", &keep_for_task)
+                    .await
+            };
+
+            let (rot_task, rev_task) = if rotation_first {
+                let rot_task = tokio::spawn(rotate);
+                wait_for_pg_lock(&store.pool, rot_pid).await;
+                let rev_task = tokio::spawn(revoke);
+                wait_for_pg_lock(&store.pool, rev_pid).await;
+                (rot_task, rev_task)
+            } else {
+                let rev_task = tokio::spawn(revoke);
+                wait_for_pg_lock(&store.pool, rev_pid).await;
+                let rot_task = tokio::spawn(rotate);
+                wait_for_pg_lock(&store.pool, rot_pid).await;
+                (rot_task, rev_task)
+            };
+
+            gate.commit().await.unwrap();
+            let (rot_res, rev_res) = tokio::time::timeout(Duration::from_secs(10), async {
+                (rot_task.await.unwrap(), rev_task.await.unwrap())
+            })
+            .await
+            .expect("pg selective revocation and rotation must finish without deadlock");
+            let deleted = rev_res.unwrap();
+
+            assert!(store.load_session(old_cookie).await.unwrap().is_none());
+            match (keep_choice, rotation_first) {
+                ("sibling", true) => {
+                    assert!(rot_res.unwrap().is_some());
+                    assert_eq!(deleted, 1);
+                    assert!(store.load_session(new_cookie).await.unwrap().is_none());
+                    assert!(store.load_session(sibling_cookie).await.unwrap().is_some());
+                }
+                ("sibling", false) => {
+                    assert!(matches!(rot_res, Err(saysion::SessionError::Conflict(_))));
+                    assert_eq!(deleted, 1);
+                    assert!(store.load_session(new_cookie).await.unwrap().is_none());
+                    assert!(store.load_session(sibling_cookie).await.unwrap().is_some());
+                }
+                ("old_id", true) => {
+                    assert!(rot_res.unwrap().is_some());
+                    assert_eq!(deleted, 2);
+                    assert!(store.load_session(new_cookie).await.unwrap().is_none());
+                    assert!(store.load_session(sibling_cookie).await.unwrap().is_none());
+                    assert!(store.list_principal("alice").await.unwrap().is_empty());
+                }
+                ("old_id", false) => {
+                    assert_eq!(deleted, 1);
+                    assert!(rot_res.unwrap().is_some());
+                    assert!(store.load_session(new_cookie).await.unwrap().is_some());
+                    assert!(store.load_session(sibling_cookie).await.unwrap().is_none());
+                    assert_eq!(store.list_principal("alice").await.unwrap()[0].id(), new_id);
+                }
+                ("new_id", true) => {
+                    assert!(rot_res.unwrap().is_some());
+                    assert_eq!(deleted, 1);
+                    assert!(store.load_session(new_cookie).await.unwrap().is_some());
+                    assert!(store.load_session(sibling_cookie).await.unwrap().is_none());
+                    assert_eq!(store.list_principal("alice").await.unwrap()[0].id(), new_id);
+                }
+                ("new_id", false) => {
+                    assert_eq!(deleted, 2);
+                    assert!(matches!(rot_res, Err(saysion::SessionError::Conflict(_))));
+                    assert!(store.load_session(new_cookie).await.unwrap().is_none());
+                    assert!(store.load_session(sibling_cookie).await.unwrap().is_none());
+                    assert!(store.list_principal("alice").await.unwrap().is_empty());
+                }
+                _ => unreachable!(),
+            }
+
+            sqlx::query(AssertSqlSafe(format!("DROP FUNCTION {function}() CASCADE")))
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            rot_pool.close().await;
+            rev_pool.close().await;
+            store.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; exercised by the backend CI job"]
+async fn pg_destroy_principal_session_interleaves_with_rotation_in_both_orders() {
+    // 1. target_id == old_id in both commit orders (tuple lock wait in PostgreSQL).
+    for rotation_first in [true, false] {
+        let store = fresh_store().await;
+        let mut alice = Session::new();
+        alice.set_principal("alice");
+        let old_id = alice.id();
+        let old_cookie = store.store_session(alice).await.unwrap().unwrap();
+
+        let (rotating, new_id, new_cookie) = rotate_with_audit_cookie(
+            store
+                .load_session(old_cookie.clone())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+
+        let lock_key = rand::random::<i64>();
+        let function = format!("{}_one_gate", store.table);
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_advisory_xact_lock({lock_key}); RETURN OLD; END $$"
+        )))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TRIGGER one_revocation_gate AFTER DELETE ON {} \
+             FOR EACH ROW EXECUTE FUNCTION {function}()",
+            store.table
+        )))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let mut gate = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+
+        let rot_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url())
+            .await
+            .unwrap();
+        let rev_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url())
+            .await
+            .unwrap();
+        let rot_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&rot_pool)
+            .await
+            .unwrap();
+        let rev_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&rev_pool)
+            .await
+            .unwrap();
+
+        let rot_store = SqlxPostgresStore::new(rot_pool.clone())
+            .with_table(AssertSqlSafe(store.table.as_str()));
+        let rev_store = SqlxPostgresStore::new(rev_pool.clone())
+            .with_table(AssertSqlSafe(store.table.as_str()));
+
+        let target = old_id.clone();
+        let rotate = async move { rot_store.store_session(rotating).await };
+        let revoke = async move { rev_store.destroy_principal_session("alice", &target).await };
+
+        let (rot_task, rev_task) = if rotation_first {
+            let rot_task = tokio::spawn(rotate);
+            wait_for_pg_lock(&store.pool, rot_pid).await;
+            let rev_task = tokio::spawn(revoke);
+            wait_for_pg_lock(&store.pool, rev_pid).await;
+            (rot_task, rev_task)
+        } else {
+            let rev_task = tokio::spawn(revoke);
+            wait_for_pg_lock(&store.pool, rev_pid).await;
+            let rot_task = tokio::spawn(rotate);
+            wait_for_pg_lock(&store.pool, rot_pid).await;
+            (rot_task, rev_task)
+        };
+
+        gate.commit().await.unwrap();
+        let (rot_res, rev_res) = tokio::time::timeout(Duration::from_secs(10), async {
+            (rot_task.await.unwrap(), rev_task.await.unwrap())
+        })
+        .await
+        .unwrap();
+        let revoked = rev_res.unwrap();
+
+        assert!(store.load_session(old_cookie).await.unwrap().is_none());
+        if rotation_first {
+            assert!(rot_res.unwrap().is_some());
+            assert!(!revoked);
+            assert!(store.load_session(new_cookie).await.unwrap().is_some());
+            assert_eq!(store.list_principal("alice").await.unwrap()[0].id(), new_id);
+        } else {
+            assert!(revoked);
+            assert!(matches!(rot_res, Err(saysion::SessionError::Conflict(_))));
+            assert!(store.load_session(new_cookie).await.unwrap().is_none());
+            assert!(store.list_principal("alice").await.unwrap().is_empty());
+        }
+
+        sqlx::query(AssertSqlSafe(format!("DROP FUNCTION {function}() CASCADE")))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        rot_pool.close().await;
+        rev_pool.close().await;
+        store.finish().await;
+    }
+
+    // 2. target_id == new_id in both commit orders (Revoke->Rotate while Rotate is uncommitted in
+    //    AFTER INSERT, and Rotate->Revoke immediately after Rotate commits).
+    for rotate_commits_first in [false, true] {
+        let store = fresh_store().await;
+        let mut alice = Session::new();
+        alice.set_principal("alice");
+        let old_cookie = store.store_session(alice).await.unwrap().unwrap();
+        let (rotating, new_id, new_cookie) = rotate_with_audit_cookie(
+            store
+                .load_session(old_cookie.clone())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+
+        let lock_key = rand::random::<i64>();
+        let function = format!("{}_ins_gate", store.table);
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_advisory_xact_lock({lock_key}); RETURN NEW; END $$"
+        )))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TRIGGER ins_revocation_gate AFTER INSERT ON {} \
+             FOR EACH ROW EXECUTE FUNCTION {function}()",
+            store.table
+        )))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let mut gate = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+
+        let rot_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url())
+            .await
+            .unwrap();
+        let rot_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&rot_pool)
+            .await
+            .unwrap();
+        let rot_store = SqlxPostgresStore::new(rot_pool.clone())
+            .with_table(AssertSqlSafe(store.table.as_str()));
+
+        let rot_task = tokio::spawn(async move { rot_store.store_session(rotating).await });
+        wait_for_pg_lock(&store.pool, rot_pid).await;
+
+        let (rot_res, revoked) = if rotate_commits_first {
+            gate.commit().await.unwrap();
+            let rot_res = rot_task.await.unwrap();
+            let revoked = store
+                .destroy_principal_session("alice", &new_id)
+                .await
+                .unwrap();
+            (rot_res, revoked)
+        } else {
+            // While `new_id` is inserted-but-uncommitted, PostgreSQL MVCC commits
+            // targeted revocation first (`Ok(false)`), then rotation commits `new_id`.
+            let revoked = store
+                .destroy_principal_session("alice", &new_id)
+                .await
+                .unwrap();
+            gate.commit().await.unwrap();
+            let rot_res = rot_task.await.unwrap();
+            (rot_res, revoked)
+        };
+
+        assert!(rot_res.unwrap().is_some());
+        assert!(store.load_session(old_cookie).await.unwrap().is_none());
+        if rotate_commits_first {
+            assert!(revoked);
+            assert!(store.load_session(new_cookie).await.unwrap().is_none());
+            assert!(store.list_principal("alice").await.unwrap().is_empty());
+        } else {
+            assert!(!revoked);
+            assert!(store.load_session(new_cookie).await.unwrap().is_some());
+            assert_eq!(store.list_principal("alice").await.unwrap()[0].id(), new_id);
+        }
+
+        sqlx::query(AssertSqlSafe(format!("DROP FUNCTION {function}() CASCADE")))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        rot_pool.close().await;
+        store.finish().await;
+    }
+}
+
+struct PgCommitDropProxy {
+    port: u16,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PgCommitDropProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl PgCommitDropProxy {
+    async fn start(upstream_host: String, upstream_port: u16) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let armed = std::sync::Arc::new(AtomicBool::new(false));
+        let proxy_armed = std::sync::Arc::clone(&armed);
+        let task = tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((client_sock, _)) = accepted else { break };
+                        let upstream = format!("{upstream_host}:{upstream_port}");
+                        let conn_armed = std::sync::Arc::clone(&proxy_armed);
+                        conns.spawn(async move {
+                            let Ok(server_sock) = tokio::net::TcpStream::connect(&upstream).await else {
+                                return;
+                            };
+                            let (mut c_read, mut c_write) = client_sock.into_split();
+                            let (mut s_read, mut s_write) = server_sock.into_split();
+                            let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel::<()>();
+
+                            let s_to_c = tokio::spawn(async move {
+                                let mut buf = [0_u8; 4096];
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut drop_rx => {
+                                            // Drain server response until ReadyForQuery ('Z') confirms COMMIT finished.
+                                            while let Ok(n) = s_read.read(&mut buf).await {
+                                                if n == 0 || buf[..n].windows(5).any(|w| w == [b'Z', 0, 0, 0, 5]) {
+                                                    break;
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        res = s_read.read(&mut buf) => {
+                                            let Ok(n) = res else { break };
+                                            if n == 0 || c_write.write_all(&buf[..n]).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            let mut buf = [0_u8; 4096];
+                            let mut drop_tx = Some(drop_tx);
+                            while let Ok(n) = c_read.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                let is_commit = conn_armed.load(Ordering::SeqCst)
+                                    && buf[..n].windows(7).any(|w| w == b"COMMIT\0");
+                                if is_commit {
+                                    conn_armed.store(false, Ordering::SeqCst);
+                                    if let Some(tx) = drop_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    let _ = s_write.write_all(&buf[..n]).await;
+                                    break;
+                                }
+                                if s_write.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = s_to_c.await;
+                        });
+                    },
+                    _ = conns.join_next(), if !conns.is_empty() => {}
+                }
+            }
+        });
+        Self { port, armed, task }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; exercised by the backend CI job"]
+async fn pg_interrupted_rotation_after_delete_after_insert_and_unknown_commit() {
+    use std::str::FromStr as _;
+
+    // 1. Interrupt after DELETE and after INSERT (backend terminated before COMMIT -> rollback).
+    for (timing, ret_expr) in [("AFTER DELETE", "OLD"), ("AFTER INSERT", "NEW")] {
+        let store = fresh_store().await;
+        let mut alice = Session::new();
+        alice.set_principal("alice");
+        alice.insert("stage", timing).unwrap();
+        let old_id = alice.id();
+        let old_cookie = store.store_session(alice).await.unwrap().unwrap();
+
+        let (rotating, _new_id, new_cookie) = rotate_with_audit_cookie(
+            store
+                .load_session(old_cookie.clone())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+
+        let lock_key = rand::random::<i64>();
+        let function = format!("{}_int_fn", store.table);
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_advisory_xact_lock({lock_key}); RETURN {ret_expr}; END $$"
+        )))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TRIGGER int_gate {timing} ON {} \
+             FOR EACH ROW EXECUTE FUNCTION {function}()",
+            store.table
+        )))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let mut gate = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+
+        let rot_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url())
+            .await
+            .unwrap();
+        let rot_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&rot_pool)
+            .await
+            .unwrap();
+        let rot_store = SqlxPostgresStore::new(rot_pool.clone())
+            .with_table(AssertSqlSafe(store.table.as_str()));
+
+        let rot_task = tokio::spawn(async move { rot_store.store_session(rotating).await });
+        wait_for_pg_lock(&store.pool, rot_pid).await;
+
+        // Uncommitted replacement must not be usable for authentication.
+        assert!(
+            store
+                .load_session(old_cookie.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .load_session(new_cookie.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.list_principal("alice").await.unwrap().len(), 1);
+        assert_eq!(store.count_active().await.unwrap(), 1);
+
+        let _: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(rot_pid)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert!(rot_task.await.unwrap().is_err());
+        gate.rollback().await.unwrap();
+
+        let fresh_verifier = SqlxPostgresStore::from_url(&url())
+            .await
+            .unwrap()
+            .with_table(AssertSqlSafe(store.table.as_str()));
+        for verifier in [&*store, &fresh_verifier] {
+            assert!(
+                verifier
+                    .load_session(old_cookie.clone())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                verifier
+                    .load_session(new_cookie.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let listed = verifier.list_principal("alice").await.unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id(), old_id);
+            assert_eq!(verifier.count_active().await.unwrap(), 1);
+        }
+
+        sqlx::query(AssertSqlSafe(format!("DROP FUNCTION {function}() CASCADE")))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        rot_pool.close().await;
+        store.finish().await;
+    }
+
+    // 2. Interrupt when COMMIT outcome is unknown (server committed, COMMIT reply dropped).
+    {
+        let store = fresh_store().await;
+        let base_opts = sqlx::postgres::PgConnectOptions::from_str(&url()).unwrap();
+        let proxy =
+            PgCommitDropProxy::start(base_opts.get_host().to_owned(), base_opts.get_port()).await;
+        let proxy_opts = base_opts
+            .host("127.0.0.1")
+            .port(proxy.port)
+            .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+        let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(proxy_opts)
+            .await
+            .unwrap();
+        let proxy_store = SqlxPostgresStore::new(proxy_pool.clone())
+            .with_table(AssertSqlSafe(store.table.as_str()));
+
+        let mut alice = Session::new();
+        alice.set_principal("alice");
+        let old_cookie = store.store_session(alice).await.unwrap().unwrap();
+        let (rotating, new_id, new_cookie) = rotate_with_audit_cookie(
+            proxy_store
+                .load_session(old_cookie.clone())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+
+        proxy.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(proxy_store.store_session(rotating).await.is_err());
+
+        let fresh_verifier = SqlxPostgresStore::from_url(&url())
+            .await
+            .unwrap()
+            .with_table(AssertSqlSafe(store.table.as_str()));
+        for verifier in [&*store, &fresh_verifier] {
+            assert!(
+                verifier
+                    .load_session(old_cookie.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                verifier
+                    .load_session(new_cookie.clone())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let listed = verifier.list_principal("alice").await.unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id(), new_id);
+            assert_eq!(verifier.count_active().await.unwrap(), 1);
+        }
+
+        proxy_pool.close().await;
+        store.finish().await;
+    }
+}

@@ -175,7 +175,7 @@ async fn main() -> saysion::Result {
         .await?
         .with_collection("sessions");
 
-    // Create the TTL index. Idempotent — safe to call on every startup.
+    // Create the session_id, TTL, and principal indexes. Idempotent — safe to call on every startup.
     store.initialize().await?;
 
     let mut session = Session::new();
@@ -189,17 +189,22 @@ async fn main() -> saysion::Result {
 ```
 
 The official `mongodb` driver maintains a connection pool internally,
-so a single `MongoDbStore` can be cloned and shared. Calling
-`initialize()` creates a TTL index on `expires_at` so MongoDB purges
-expired sessions automatically.
+so a single `MongoDbStore` can be cloned and shared. Each document stores an
+immutable MongoDB `_id` (`ObjectId`) alongside a uniquely indexed `session_id`
+field holding the hashed session token. Calling `initialize()` creates the
+unique `session_id` index, a TTL index on `expires_at` so MongoDB purges
+expired sessions automatically, and a sparse index on `principal`.
 
 Session lookups always use the primary, overriding a shared client's read
 preference to avoid reloading a revoked session from a lagging secondary. Other
 client options remain in effect; read and write concerns still govern visibility
 and failover durability, so choose them for your logout and failover requirements.
 
-Rotation inserts the replacement before deleting the original. If rotation
-fails, the original cookie may still be valid. See the
+Rotation switches `session_id` in place on the existing document with a single
+atomic `replace_one` write, avoiding multi-document transactions or two-document
+windows even on standalone deployments. If rotation fails before commit, the
+original cookie remains valid; if a network drop leaves commit acknowledgement
+unknown, at most one identity is valid in storage. See the
 [session lifecycle guide](../session-lifecycle.md) for recovery steps.
 
 ## SQLx (PostgreSQL / SQLite / MySQL)
@@ -273,7 +278,12 @@ Storing the expiry as a unix-second integer keeps queries portable
 across all three databases without pulling in extra type-conversion
 features.
 
-MySQL session tables must use InnoDB for transactional rotation. `migrate()`
+MySQL session tables must use InnoDB for transactional rotation and principal
+revocation coordination. Both PostgreSQL (`LOCK TABLE`) and MySQL/InnoDB
+(record-locked `READ COMMITTED` transactions) coordinate `destroy_principal`,
+`destroy_principal_except`, and `destroy_principal_session` with concurrent
+rotations so replacements cannot escape revocation or cause gap-lock deadlocks
+while ordinary reads remain unblocked. `migrate()`
 explicitly creates new InnoDB tables and rejects existing tables using another
 engine. Run it after upgrading; arrange any required engine conversion explicitly
 before use. The store never converts existing tables or data automatically.
