@@ -8,7 +8,9 @@ use mongodb::{Client, Collection, IndexModel};
 use serde::{Deserialize, Serialize};
 
 use crate::session_store::record_result;
-use crate::{ActiveSessionStore, PrincipalSessionStore, Result, Session, SessionStore};
+use crate::{
+    ActiveSessionStore, PrincipalSessionStore, Result, Session, SessionSnapshot, SessionStore,
+};
 
 const DEFAULT_COLLECTION: &str = "saysion_sessions";
 
@@ -48,6 +50,31 @@ fn active_filter(now: &jiff::Timestamp) -> mongodb::bson::Document {
 fn lookup_filter(id: &str, now: &jiff::Timestamp) -> mongodb::bson::Document {
     doc! {
         "_id": id,
+        "$or": [
+            { "expires_at": null },
+            { "expires_at": { "$gte": cutoff_datetime(now) } },
+        ],
+    }
+}
+
+fn principal_active_filter(principal: &str, now: &jiff::Timestamp) -> mongodb::bson::Document {
+    doc! {
+        "principal": principal,
+        "$or": [
+            { "expires_at": null },
+            { "expires_at": { "$gte": cutoff_datetime(now) } },
+        ],
+    }
+}
+
+fn principal_session_filter(
+    principal: &str,
+    session_id: &str,
+    now: &jiff::Timestamp,
+) -> mongodb::bson::Document {
+    doc! {
+        "_id": session_id,
+        "principal": principal,
         "$or": [
             { "expires_at": null },
             { "expires_at": { "$gte": cutoff_datetime(now) } },
@@ -105,6 +132,19 @@ fn decode_session_doc(doc: &SessionDoc, cookie_value: &str) -> Result<Option<Ses
         parsed.set_expiry_for_load(touched.expiry);
     }
     parsed.validate_loaded(cookie_value)
+}
+
+fn decode_snapshot_doc(doc: &SessionDoc) -> Result<SessionSnapshot> {
+    let mut snapshot = SessionSnapshot::from_json(&doc.session)?;
+    if snapshot.id() != doc.id {
+        return Err(crate::SessionError::invalid_token(
+            "stored session ID does not match record key",
+        ));
+    }
+    if let Some(touched) = &doc.touched {
+        snapshot = snapshot.with_expiry(touched.expiry);
+    }
+    Ok(snapshot)
 }
 
 impl MongoDbStore {
@@ -172,6 +212,50 @@ impl MongoDbStore {
             .delete_many(doc! { "principal": principal, "_id": { "$ne": keep_id } })
             .await?
             .deleted_count)
+    }
+
+    /// Return read-only [`SessionSnapshot`]s of all active (unexpired) stored
+    /// sessions bound to `principal`, reading from the primary and sorting by
+    /// [`SessionSnapshot::id`] ascending.
+    pub async fn list_principal(&self, principal: &str) -> Result<Vec<SessionSnapshot>> {
+        let now = jiff::Timestamp::now();
+        let mut cursor = self
+            .coll()
+            .find(principal_active_filter(principal, &now))
+            .selection_criteria(ReadPreference::Primary.into())
+            .await?;
+        let mut snapshots = Vec::new();
+        while cursor.advance().await? {
+            let doc = cursor.deserialize_current()?;
+            let snapshot = decode_snapshot_doc(&doc)?;
+            if snapshot.principal() == Some(principal)
+                && snapshot.expiry().is_none_or(|&expiry| expiry >= now)
+            {
+                snapshots.push(snapshot);
+            }
+        }
+        snapshots.sort_by(|a, b| a.id().cmp(b.id()));
+        Ok(snapshots)
+    }
+
+    /// Atomically delete the session document `_id == session_id` only if it
+    /// currently exists, is not expired, and is bound to `principal`.
+    pub async fn destroy_principal_session(
+        &self,
+        principal: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        let now = jiff::Timestamp::now();
+        let deleted = self
+            .coll()
+            .find_one_and_delete(principal_session_filter(principal, session_id, &now))
+            .await?;
+        let Some(doc) = deleted else {
+            return Ok(false);
+        };
+        let snapshot = decode_snapshot_doc(&doc)?;
+        Ok(snapshot.principal() == Some(principal)
+            && snapshot.expiry().is_none_or(|&expiry| expiry >= now))
     }
 
     /// Returns the exact number of stored session documents using the `_id`
@@ -365,6 +449,14 @@ impl PrincipalSessionStore for MongoDbStore {
     async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
         MongoDbStore::destroy_principal_except(self, principal, keep_id).await
     }
+
+    async fn list_principal(&self, principal: &str) -> Result<Vec<SessionSnapshot>> {
+        MongoDbStore::list_principal(self, principal).await
+    }
+
+    async fn destroy_principal_session(&self, principal: &str, session_id: &str) -> Result<bool> {
+        MongoDbStore::destroy_principal_session(self, principal, session_id).await
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +517,28 @@ mod tests {
                 ],
             }
         );
+
+        assert_eq!(
+            principal_active_filter("user:alice", &jiff::Timestamp::UNIX_EPOCH),
+            doc! {
+                "principal": "user:alice",
+                "$or": [
+                    { "expires_at": null },
+                    { "expires_at": { "$gte": BsonDateTime::from_millis(0) } },
+                ],
+            }
+        );
+        assert_eq!(
+            principal_session_filter("user:alice", "sid-1", &jiff::Timestamp::UNIX_EPOCH),
+            doc! {
+                "_id": "sid-1",
+                "principal": "user:alice",
+                "$or": [
+                    { "expires_at": null },
+                    { "expires_at": { "$gte": BsonDateTime::from_millis(0) } },
+                ],
+            }
+        );
     }
 
     #[test]
@@ -470,6 +584,27 @@ mod tests {
             Some(vec!["item-a".to_owned(), "item-b".to_owned()])
         );
         assert!(!loaded_permanent.data_changed());
+
+        let snap_some = decode_snapshot_doc(&touched_some)?;
+        assert_eq!(snap_some.expiry(), Some(&extended));
+        assert_eq!(
+            snap_some.get::<Vec<String>>("cart"),
+            Some(vec!["item-a".to_owned(), "item-b".to_owned()])
+        );
+        assert_eq!(snap_some.len(), 2);
+
+        let snap_none = decode_snapshot_doc(&touched_none)?;
+        assert_eq!(snap_none.expiry(), None);
+        assert_eq!(snap_none.get::<u128>("big"), Some(u128::MAX));
+
+        let misbound = SessionDoc {
+            id: "different-doc-id".to_owned(),
+            expires_at: None,
+            principal: None,
+            session: touched_none.session,
+            touched: None,
+        };
+        assert!(decode_snapshot_doc(&misbound).is_err());
         Ok(())
     }
 }

@@ -125,10 +125,13 @@ async fn member(
 #[tokio::test]
 async fn secondary_client_preference_cannot_reload_a_revoked_session() {
     let mut session = Session::new();
+    session.set_principal("alice");
     session.insert("user_id", 42).unwrap();
+    let expected_id = session.id();
     let record = doc! {
-        "_id": session.id(),
+        "_id": &expected_id,
         "expires_at": bson::Bson::Null,
+        "principal": "alice",
         "session": serde_json::to_string(&session).unwrap(),
     };
     let cookie = session.into_cookie_value().unwrap();
@@ -153,6 +156,11 @@ async fn secondary_client_preference_cannot_reload_a_revoked_session() {
     let secondary_task = tokio::spawn(member(secondary, false, hosts, record, deleted.clone()));
     let store = MongoDbStore::from_uri(&url, "audit").await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
+        let listed_before = store.list_principal("alice").await.unwrap();
+        assert_eq!(listed_before.len(), 1);
+        assert_eq!(listed_before[0].id(), expected_id);
+        assert_eq!(listed_before[0].get::<i32>("user_id"), Some(42));
+
         let loaded = store.load_session(cookie.clone()).await.unwrap().unwrap();
         store.destroy_session(loaded).await.unwrap();
         assert!(
@@ -160,6 +168,10 @@ async fn secondary_client_preference_cannot_reload_a_revoked_session() {
             "primary acknowledged delete"
         );
         assert!(store.load_session(cookie).await.unwrap().is_none());
+        assert!(
+            store.list_principal("alice").await.unwrap().is_empty(),
+            "list_principal must read from primary, not lagging secondary"
+        );
     })
     .await
     .unwrap();

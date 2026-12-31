@@ -4,11 +4,14 @@ use std::sync::Arc;
 use crate::session::RawJson;
 use crate::{Result, Session, SessionConflict};
 
-/// The immutable serialized representation captured for a server-side save.
+/// An immutable, read-only representation of a persisted or pending session.
 ///
-/// Its JSON and postcard fields match [`Session`], but it has no mutation or
-/// lifecycle methods. Cloning it shares the immutable map via `Arc` without
-/// copying keys or values, and cannot modify the pending save's contents.
+/// Used both as the serialized payload captured by [`SessionSave`] for a
+/// server-side write and as an active session summary returned by
+/// [`crate::PrincipalSessionStore::list_principal`]. Its JSON and postcard
+/// fields match [`Session`], but it exposes no cookie tokens, mutation APIs, or
+/// lifecycle handles. Cloning it shares the immutable map via `Arc` without
+/// copying keys or values, and cannot modify a pending save's contents.
 #[derive(Clone)]
 pub struct SessionSnapshot {
     id: String,
@@ -55,6 +58,24 @@ impl SessionSnapshot {
         }
     }
 
+    #[cfg(any(
+        test,
+        feature = "redis",
+        feature = "mongodb",
+        feature = "sqlx-postgres",
+        feature = "sqlx-sqlite",
+        feature = "sqlx-mysql"
+    ))]
+    pub(crate) fn from_json(json: &str) -> std::result::Result<Self, serde_json::Error> {
+        crate::session::snapshot_from_json_str(json)
+    }
+
+    #[cfg(any(test, feature = "mongodb"))]
+    pub(crate) fn with_expiry(mut self, expiry: Option<jiff::Timestamp>) -> Self {
+        self.expiry = expiry;
+        self
+    }
+
     /// The target ID to use for this snapshot's backend record.
     pub fn id(&self) -> &str {
         &self.id
@@ -73,6 +94,74 @@ impl SessionSnapshot {
     /// Read a captured raw JSON value without acquiring a session lock.
     pub fn get_raw(&self, key: &str) -> Option<&str> {
         self.data.get(key).map(RawJson::as_str)
+    }
+
+    /// Deserialize a value of type `T` from this snapshot, distinguishing a
+    /// missing key (`Ok(None)`) from a JSON deserialization failure (`Err`).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use saysion::Session;
+    /// # fn main() -> saysion::Result {
+    /// let mut session = Session::new();
+    /// session.insert("device", "desktop")?;
+    /// let save = session.prepare_save()?;
+    /// let snapshot = save.session();
+    /// assert_eq!(
+    ///     snapshot.try_get::<String>("device")?,
+    ///     Some("desktop".to_owned())
+    /// );
+    /// assert_eq!(snapshot.try_get::<String>("missing")?, None);
+    /// assert!(snapshot.try_get::<u64>("device").is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn try_get<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> std::result::Result<Option<T>, serde_json::Error> {
+        match self.get_raw(key) {
+            Some(raw) => serde_json::from_str(raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Deserialize a value of type `T` from this snapshot, returning `None`
+    /// when the key is absent or cannot be deserialized as `T`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use saysion::Session;
+    /// # fn main() -> saysion::Result {
+    /// let mut session = Session::new();
+    /// session.insert("device", "mobile")?;
+    /// let save = session.prepare_save()?;
+    /// assert_eq!(
+    ///     save.session().get::<String>("device").as_deref(),
+    ///     Some("mobile")
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.try_get(key).ok().flatten()
+    }
+
+    /// Returns `true` if this snapshot contains an entry for `key`.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.data.contains_key(key)
+    }
+
+    /// Returns the number of key-value entries in this snapshot.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Returns `true` if this snapshot contains zero key-value entries.
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
     }
 
     /// Serialize this snapshot to JSON in the wire format expected by [`Session`].
@@ -260,5 +349,51 @@ impl SessionSave {
         self.source.mark_persisted();
         self.source.acknowledge_revision(self.revision);
         self.source.into_cookie_value()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_decodes_v2_and_legacy_v1_json_and_supports_typed_inspection() -> Result {
+        let mut session = Session::new();
+        session.set_principal("user:42");
+        session.insert("device", "macbook")?;
+        session.insert("count", 7_u32)?;
+        let expected_id = session.id();
+        let v2_json = serde_json::to_string(&session)?;
+
+        let decoded_v2 = SessionSnapshot::from_json(&v2_json)?;
+        assert_eq!(decoded_v2.id(), expected_id);
+        assert_eq!(decoded_v2.principal(), Some("user:42"));
+        assert_eq!(decoded_v2.len(), 2);
+        assert!(!decoded_v2.is_empty());
+        assert!(decoded_v2.contains_key("device"));
+        assert!(!decoded_v2.contains_key("other"));
+        assert_eq!(
+            decoded_v2.get::<String>("device").as_deref(),
+            Some("macbook")
+        );
+        assert_eq!(decoded_v2.try_get::<u32>("count")?, Some(7));
+        assert_eq!(decoded_v2.try_get::<u32>("other")?, None);
+        assert!(decoded_v2.try_get::<u32>("device").is_err());
+
+        let deadline = jiff::Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(90);
+        let with_exp = decoded_v2.with_expiry(Some(deadline));
+        assert_eq!(with_exp.expiry(), Some(&deadline));
+        assert_eq!(with_exp.with_expiry(None).expiry(), None);
+
+        let legacy_v1 = r#"{"id":"legacy-1","expiry":null,"data":{"device":"\"iphone\"","n":"9"}}"#;
+        let decoded_v1 = SessionSnapshot::from_json(legacy_v1)?;
+        assert_eq!(decoded_v1.id(), "legacy-1");
+        assert_eq!(decoded_v1.principal(), None);
+        assert_eq!(
+            decoded_v1.get::<String>("device").as_deref(),
+            Some("iphone")
+        );
+        assert_eq!(decoded_v1.try_get::<u32>("n")?, Some(9));
+        Ok(())
     }
 }

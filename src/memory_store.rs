@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use async_lock::RwLock;
 
 use crate::session_store::record_result;
-use crate::{ActiveSessionStore, PrincipalSessionStore, Result, Session, SessionStore};
+use crate::{
+    ActiveSessionStore, PrincipalSessionStore, Result, Session, SessionSnapshot, SessionStore,
+};
 
 const SHARD_COUNT: usize = 64;
 const CLEANUP_BATCH_SIZE: usize = 256;
@@ -620,6 +622,69 @@ impl MemoryStore {
         }
         Ok(removed)
     }
+
+    /// Return read-only [`SessionSnapshot`]s of all active (unexpired)
+    /// sessions bound to `principal`, sorted by [`SessionSnapshot::id`]
+    /// ascending.
+    pub async fn list_principal(&self, principal: &str) -> Result<Vec<SessionSnapshot>> {
+        // Acquire shard read locks in ascending index order so concurrent
+        // cross-shard rotations cannot cause a session to be omitted or listed
+        // twice across shards.
+        let mut guards = Vec::with_capacity(self.inner.shards.len());
+        for slot in &self.inner.shards {
+            guards.push(slot.lock.read().await);
+        }
+        let now = jiff::Timestamp::now();
+        let mut snapshots = Vec::new();
+        for shard in &guards {
+            let Some(ids) = shard.principals.get(principal) else {
+                continue;
+            };
+            for id in ids {
+                let Some(record) = shard.records.get(id.as_ref()) else {
+                    continue;
+                };
+                let snapshot = record.read_only_snapshot();
+                if snapshot.id() != id.as_ref() {
+                    return Err(crate::SessionError::invalid_token(
+                        "stored session ID does not match record key",
+                    ));
+                }
+                if snapshot.principal() == Some(principal)
+                    && snapshot.expiry().is_none_or(|&expiry| expiry >= now)
+                {
+                    snapshots.push(snapshot);
+                }
+            }
+        }
+        drop(guards);
+        snapshots.sort_by(|a, b| a.id().cmp(b.id()));
+        Ok(snapshots)
+    }
+
+    /// Atomically remove `session_id` only if it currently exists, is not
+    /// expired, and is bound to `principal`.
+    pub async fn destroy_principal_session(
+        &self,
+        principal: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        let now = jiff::Timestamp::now();
+        let slot = &self.inner.shards[shard_index(session_id)];
+        let mut state = slot.lock.write().await;
+        let is_matching_active = state.records.get(session_id).is_some_and(|record| {
+            record.principal().as_deref() == Some(principal)
+                && record.expiry().is_none_or(|expiry| expiry >= now)
+        });
+        if !is_matching_active {
+            return Ok(false);
+        }
+        let removed = state.remove(session_id);
+        slot.sync_earliest(&state);
+        drop(state);
+        drop(removed);
+        Ok(true)
+    }
 }
 
 impl ActiveSessionStore for MemoryStore {
@@ -635,6 +700,14 @@ impl PrincipalSessionStore for MemoryStore {
 
     async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
         MemoryStore::destroy_principal_except(self, principal, keep_id).await
+    }
+
+    async fn list_principal(&self, principal: &str) -> Result<Vec<SessionSnapshot>> {
+        MemoryStore::list_principal(self, principal).await
+    }
+
+    async fn destroy_principal_session(&self, principal: &str, session_id: &str) -> Result<bool> {
+        MemoryStore::destroy_principal_session(self, principal, session_id).await
     }
 }
 
@@ -1239,6 +1312,81 @@ mod tests {
         assert!(store.load_session(kept_cookie).await?.is_none());
         assert!(store.load_session(bob_cookie).await?.is_some());
         assert_eq!(ActiveSessionStore::count_active(&store).await?, 1);
+        assert_all_shards_consistent(&store).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_principal_and_destroy_principal_session_keep_shard_indexes_consistent() -> Result
+    {
+        let store = MemoryStore::new();
+        let now = jiff::Timestamp::now();
+
+        let mut alice_a = Session::new();
+        alice_a.set_principal("alice");
+        alice_a.insert("device", "laptop")?;
+        alice_a.set_expiry(now + jiff::SignedDuration::from_secs(300));
+        let shard_a = shard_index(&alice_a.id());
+        let id_a = alice_a.id();
+        let cookie_a = store.store_session(alice_a).await?.unwrap();
+
+        let mut alice_b = Session::new();
+        while shard_index(&alice_b.id()) == shard_a {
+            alice_b = Session::new();
+        }
+        alice_b.set_principal("alice");
+        alice_b.insert("device", "phone")?;
+        let id_b = alice_b.id();
+        let cookie_b = store.store_session(alice_b).await?.unwrap();
+
+        let mut alice_expired = Session::new();
+        alice_expired.set_principal("alice");
+        alice_expired.insert("device", "old-tablet")?;
+        alice_expired.set_expiry(now - jiff::SignedDuration::from_millis(10));
+        let id_expired = alice_expired.id();
+        store.store_session(alice_expired).await?;
+
+        let mut bob = Session::new();
+        bob.set_principal("bob");
+        bob.insert("device", "workstation")?;
+        let bob_id = bob.id();
+        let bob_cookie = store.store_session(bob).await?.unwrap();
+
+        let listed = store.list_principal("alice").await?;
+        assert_eq!(listed.len(), 2);
+        let mut expected_ids = [id_a.clone(), id_b.clone()];
+        expected_ids.sort();
+        assert_eq!(
+            listed.iter().map(SessionSnapshot::id).collect::<Vec<_>>(),
+            expected_ids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        // IDOR attempt on Bob's session returns Ok(false) without altering Bob's shard.
+        assert!(!store.destroy_principal_session("alice", &bob_id).await?);
+        assert!(store.load_session(bob_cookie.clone()).await?.is_some());
+        assert_all_shards_consistent(&store).await;
+
+        // Revoking an already-expired session bound to Alice returns false without mutating shards.
+        assert!(
+            !store
+                .destroy_principal_session("alice", &id_expired)
+                .await?
+        );
+        assert_all_shards_consistent(&store).await;
+
+        // Revoking Alice's own active session returns true and updates shard indexes.
+        assert!(store.destroy_principal_session("alice", &id_a).await?);
+        assert!(!store.destroy_principal_session("alice", &id_a).await?);
+        assert!(store.load_session(cookie_a).await?.is_none());
+        assert!(store.load_session(cookie_b).await?.is_some());
+        assert!(store.load_session(bob_cookie).await?.is_some());
+        let remaining = store.list_principal("alice").await?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id(), id_b);
+        assert_eq!(
+            remaining[0].get::<String>("device").as_deref(),
+            Some("phone")
+        );
         assert_all_shards_consistent(&store).await;
         Ok(())
     }

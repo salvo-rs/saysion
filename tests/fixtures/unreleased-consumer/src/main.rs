@@ -8,6 +8,8 @@ async fn typecheck_principal_and_active_traits<S>(store: &S) -> saysion::Result<
 where
     S: PrincipalSessionStore + ActiveSessionStore,
 {
+    let _snapshots: Vec<SessionSnapshot> = store.list_principal("user:1").await?;
+    let _revoked_one: bool = store.destroy_principal_session("user:1", "sid-1").await?;
     let _removed = store.destroy_principal_except("user:1", "keep-id").await?;
     store.count_active().await
 }
@@ -56,6 +58,12 @@ fn main() -> saysion::Result {
     let cloned_snapshot: SessionSnapshot = snapshot.clone();
     assert_eq!(cloned_snapshot.id(), snapshot.id());
     let _captured_value: Option<&str> = cloned_snapshot.get_raw("user_id");
+    let _typed_value: Option<u64> = cloned_snapshot.get("user_id");
+    let _try_typed_value: Option<u64> = cloned_snapshot.try_get("user_id")?;
+    let _has_key: bool = cloned_snapshot.contains_key("user_id");
+    let _len: usize = cloned_snapshot.len();
+    let _empty: bool = cloned_snapshot.is_empty();
+    let _principal: Option<&str> = cloned_snapshot.principal();
     let _captured_expiry: Option<&saysion::jiff::Timestamp> = cloned_snapshot.expiry();
     assert!(pending.origin().is_none());
     // No backend write is performed here, so do not complete this token.

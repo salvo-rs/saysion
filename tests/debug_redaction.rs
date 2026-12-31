@@ -38,3 +38,30 @@ async fn memory_store_debug_never_traverses_stored_sessions() -> saysion::Result
     assert!(store.load_session(cookie).await?.is_some());
     Ok(())
 }
+
+#[tokio::test]
+async fn session_snapshot_debug_redacts_identifiers_principals_and_data() -> saysion::Result {
+    use saysion::PrincipalSessionStore;
+
+    let store = MemoryStore::new();
+    let mut session = Session::new();
+    session.set_principal("secret-principal-account");
+    session.insert("private-session-key", "confidential-profile-value")?;
+    let id = session.id();
+    let cookie = store.store_session(session).await?.unwrap();
+
+    let snapshots =
+        PrincipalSessionStore::list_principal(&store, "secret-principal-account").await?;
+    assert_eq!(snapshots.len(), 1);
+    let snapshot = &snapshots[0];
+    for output in [format!("{snapshot:?}"), format!("{snapshot:#?}")] {
+        assert!(output.contains("SessionSnapshot"));
+        assert!(output.contains("expiry"));
+        assert!(!output.contains(&id));
+        assert!(!output.contains(&cookie));
+        assert!(!output.contains("secret-principal-account"));
+        assert!(!output.contains("private-session-key"));
+        assert!(!output.contains("confidential-profile-value"));
+    }
+    Ok(())
+}

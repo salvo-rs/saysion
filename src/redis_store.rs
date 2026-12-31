@@ -6,7 +6,9 @@ use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{AsyncCommands, Client};
 
 use crate::session_store::record_result;
-use crate::{ActiveSessionStore, PrincipalSessionStore, Result, Session, SessionStore};
+use crate::{
+    ActiveSessionStore, PrincipalSessionStore, Result, Session, SessionSnapshot, SessionStore,
+};
 
 const DEFAULT_PREFIX: &str = "saysion/";
 const SCAN_BATCH_SIZE: usize = 256;
@@ -383,6 +385,30 @@ return 1"
 );
 const DESTROY_SHA1: &str = "f5308b80124ba3ea8b2eb108e38efeaed40dc147";
 
+// Atomically delete a single session key only if its stored JSON record is
+// currently bound to the expected principal, returning the raw deleted payload
+// so the caller can verify exact timestamp expiry.
+const DESTROY_PRINCIPAL_SESSION_LUA: &str = with_record_helpers!(
+    "\
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    remove_members(KEYS[2], ARGV[2])
+    return {0, ''}
+end
+local ok, principal = extract_principal(raw)
+if not ok then
+    return {-1, raw}
+end
+if principal ~= ARGV[1] then
+    remove_members(KEYS[2], ARGV[2])
+    return {0, ''}
+end
+redis.call('DEL', KEYS[1])
+remove_members(KEYS[2], ARGV[2])
+return {1, raw}"
+);
+const DESTROY_PRINCIPAL_SESSION_SHA1: &str = "0403e702339d987f68f9dde7442a9b68a53c5b54";
+
 // Capture the eligible IDs once. Reading the live ZSET again after each
 // batch could revoke newly created sessions and chase additions forever.
 const PRINCIPAL_SNAPSHOT_LUA: &str = "
@@ -409,9 +435,12 @@ remove_members(KEYS[1], unpack(members))
 return removed"
 );
 
+fn unix_millis_at(ts: jiff::Timestamp) -> i64 {
+    i64::try_from(ts.as_nanosecond().div_euclid(1_000_000)).unwrap_or(0)
+}
+
 fn now_unix_millis() -> i64 {
-    let nanos = jiff::Timestamp::now().as_nanosecond();
-    i64::try_from(nanos.div_euclid(1_000_000)).unwrap_or(0)
+    unix_millis_at(jiff::Timestamp::now())
 }
 
 fn principal_score(expiry: Option<jiff::Timestamp>) -> i64 {
@@ -508,17 +537,57 @@ async fn eval_destroy(
     }
 }
 
-async fn principal_snapshot(
+async fn eval_destroy_principal_session(
+    conn: &mut ConnectionManager,
+    session_key: &str,
+    principal_key: &str,
+    principal: &str,
+    session_id: &str,
+) -> std::result::Result<(i64, String), redis::RedisError> {
+    let result = redis::cmd("EVALSHA")
+        .arg(DESTROY_PRINCIPAL_SESSION_SHA1)
+        .arg(2)
+        .arg(session_key)
+        .arg(principal_key)
+        .arg(principal)
+        .arg(session_id)
+        .query_async(conn)
+        .await;
+    match result {
+        Err(error) if is_no_script_error(&error) => {
+            redis::cmd("EVAL")
+                .arg(DESTROY_PRINCIPAL_SESSION_LUA)
+                .arg(2)
+                .arg(session_key)
+                .arg(principal_key)
+                .arg(principal)
+                .arg(session_id)
+                .query_async(conn)
+                .await
+        }
+        other => other,
+    }
+}
+
+async fn principal_snapshot_at(
     conn: &mut ConnectionManager,
     pkey: &str,
+    now_ms: i64,
 ) -> std::result::Result<Vec<String>, redis::RedisError> {
     redis::cmd("EVAL")
         .arg(PRINCIPAL_SNAPSHOT_LUA)
         .arg(1)
         .arg(pkey)
-        .arg(now_unix_millis())
+        .arg(now_ms)
         .query_async(conn)
         .await
+}
+
+async fn principal_snapshot(
+    conn: &mut ConnectionManager,
+    pkey: &str,
+) -> std::result::Result<Vec<String>, redis::RedisError> {
+    principal_snapshot_at(conn, pkey, now_unix_millis()).await
 }
 
 async fn eval_principal_destroy_batch(
@@ -663,6 +732,86 @@ impl RedisStore {
             removed += eval_principal_destroy_batch(&mut conn, &pkey, &self.prefix, batch).await?;
         }
         Ok(removed)
+    }
+
+    /// Return read-only [`SessionSnapshot`]s of all active (unexpired) sessions
+    /// currently indexed under `principal`, sorted by [`SessionSnapshot::id`]
+    /// ascending.
+    ///
+    /// Captures one candidate ID snapshot from the principal index (pruning
+    /// expired index members) and fetches stored JSON records in bounded `MGET`
+    /// batches of up to 256 keys, verifying both exact principal binding and
+    /// exact timestamp expiry on each fetched record.
+    pub async fn list_principal(&self, principal: &str) -> Result<Vec<SessionSnapshot>> {
+        let now = jiff::Timestamp::now();
+        let mut conn = self.conn.clone();
+        let pkey = self.principal_key(principal);
+        let members = principal_snapshot_at(&mut conn, &pkey, unix_millis_at(now)).await?;
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut snapshots = Vec::with_capacity(members.len());
+        for batch in members.chunks(SCAN_BATCH_SIZE) {
+            let keys: Vec<String> = batch.iter().map(|id| self.key(id)).collect();
+            let values: Vec<Option<String>> =
+                redis::cmd("MGET").arg(&keys).query_async(&mut conn).await?;
+            for (member_id, raw) in batch.iter().zip(values) {
+                let Some(json) = raw else {
+                    continue;
+                };
+                let snapshot = SessionSnapshot::from_json(&json)?;
+                if snapshot.id() != member_id {
+                    return Err(crate::SessionError::invalid_token(
+                        "stored session ID does not match record key",
+                    ));
+                }
+                if snapshot.principal() == Some(principal)
+                    && snapshot.expiry().is_none_or(|&expiry| expiry >= now)
+                {
+                    snapshots.push(snapshot);
+                }
+            }
+        }
+        snapshots.sort_by(|a, b| a.id().cmp(b.id()));
+        Ok(snapshots)
+    }
+
+    /// Atomically delete `session_id` only if it currently exists, is not
+    /// expired, and is bound to `principal`.
+    pub async fn destroy_principal_session(
+        &self,
+        principal: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        let now = jiff::Timestamp::now();
+        let mut conn = self.conn.clone();
+        let (status, raw) = eval_destroy_principal_session(
+            &mut conn,
+            &self.key(session_id),
+            &self.principal_key(principal),
+            principal,
+            session_id,
+        )
+        .await?;
+        match status {
+            0 => Ok(false),
+            -1 => {
+                let _ = SessionSnapshot::from_json(&raw)?;
+                Err(crate::SessionError::codec(
+                    "stored Redis session has unrecognized JSON layout",
+                ))
+            }
+            _ => {
+                let snapshot = SessionSnapshot::from_json(&raw)?;
+                if snapshot.id() != session_id {
+                    return Err(crate::SessionError::invalid_token(
+                        "stored session ID does not match record key",
+                    ));
+                }
+                Ok(snapshot.principal() == Some(principal)
+                    && snapshot.expiry().is_none_or(|&expiry| expiry >= now))
+            }
+        }
     }
 
     async fn scan_session_count(&self) -> Result<u64> {
@@ -1021,6 +1170,14 @@ impl PrincipalSessionStore for RedisStore {
     async fn destroy_principal_except(&self, principal: &str, keep_id: &str) -> Result<u64> {
         RedisStore::destroy_principal_except(self, principal, keep_id).await
     }
+
+    async fn list_principal(&self, principal: &str) -> Result<Vec<SessionSnapshot>> {
+        RedisStore::list_principal(self, principal).await
+    }
+
+    async fn destroy_principal_session(&self, principal: &str, session_id: &str) -> Result<bool> {
+        RedisStore::destroy_principal_session(self, principal, session_id).await
+    }
 }
 
 #[cfg(test)]
@@ -1088,6 +1245,11 @@ mod tests {
             ("TOUCH", TOUCH_LUA, TOUCH_SHA1),
             ("STORE", STORE_LUA, STORE_SHA1),
             ("DESTROY", DESTROY_LUA, DESTROY_SHA1),
+            (
+                "DESTROY_PRINCIPAL_SESSION",
+                DESTROY_PRINCIPAL_SESSION_LUA,
+                DESTROY_PRINCIPAL_SESSION_SHA1,
+            ),
         ]
         .into_iter()
         .map(|(name, script, expected)| (name, sha1_hex(script.as_bytes()), expected))
@@ -1164,6 +1326,10 @@ mod tests {
             (TOUCH_LUA, TOUCH_SHA1),
             (STORE_LUA, STORE_SHA1),
             (DESTROY_LUA, DESTROY_SHA1),
+            (
+                DESTROY_PRINCIPAL_SESSION_LUA,
+                DESTROY_PRINCIPAL_SESSION_SHA1,
+            ),
         ] {
             let actual: String = redis::cmd("SCRIPT")
                 .arg("LOAD")
@@ -1431,8 +1597,9 @@ return 1"
         use tokio::task::JoinHandle;
 
         use super::{
-            DESTROY_LUA, DESTROY_SHA1, PRINCIPAL_DESTROY_LUA, PRINCIPAL_SNAPSHOT_LUA, ROTATE_LUA,
-            ROTATE_SHA1, STORE_LUA, STORE_SHA1, TOUCH_LUA, TOUCH_SHA1,
+            DESTROY_LUA, DESTROY_PRINCIPAL_SESSION_LUA, DESTROY_PRINCIPAL_SESSION_SHA1,
+            DESTROY_SHA1, PRINCIPAL_DESTROY_LUA, PRINCIPAL_SNAPSHOT_LUA, ROTATE_LUA, ROTATE_SHA1,
+            STORE_LUA, STORE_SHA1, TOUCH_LUA, TOUCH_SHA1,
         };
         use crate::{RedisStore, Session, SessionConflict, SessionStore};
 
@@ -1444,6 +1611,7 @@ return 1"
             touch_cached: bool,
             store_cached: bool,
             destroy_cached: bool,
+            destroy_principal_session_cached: bool,
             evalsha_calls: usize,
             eval_calls: usize,
             touch_evalsha_calls: usize,
@@ -1847,6 +2015,33 @@ return 1"
             format!(":{removed}\r\n").into_bytes()
         }
 
+        fn exec_destroy_principal_session(state: &mut MockState, args: &[Vec<u8>]) -> Vec<u8> {
+            let session_key = &args[3];
+            let principal_key = &args[4];
+            let expected_principal = &args[5];
+            let session_id = &args[6];
+            let Some(raw) = state.kv.get(session_key).cloned() else {
+                zset_remove(state, principal_key, session_id);
+                return b"*2\r\n:0\r\n$0\r\n\r\n".to_vec();
+            };
+            let Ok(rec_principal) = extract_principal_mirror(state, &raw) else {
+                let mut out = format!("*2\r\n:-1\r\n${}\r\n", raw.len()).into_bytes();
+                out.extend_from_slice(&raw);
+                out.extend_from_slice(b"\r\n");
+                return out;
+            };
+            if rec_principal.as_deref().map(str::as_bytes) != Some(expected_principal.as_slice()) {
+                zset_remove(state, principal_key, session_id);
+                return b"*2\r\n:0\r\n$0\r\n\r\n".to_vec();
+            }
+            state.kv.remove(session_key);
+            zset_remove(state, principal_key, session_id);
+            let mut out = format!("*2\r\n:1\r\n${}\r\n", raw.len()).into_bytes();
+            out.extend_from_slice(&raw);
+            out.extend_from_slice(b"\r\n");
+            out
+        }
+
         async fn spawn_mock_redis() -> std::io::Result<MockRedis> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let url = format!("redis://{}", listener.local_addr()?);
@@ -1892,6 +2087,23 @@ return 1"
                                         }
                                         None => b"$-1\r\n".to_vec(),
                                     },
+                                    "MGET" => {
+                                        let mut out =
+                                            format!("*{}\r\n", args.len() - 1).into_bytes();
+                                        for key in &args[1..] {
+                                            match s.kv.get(key) {
+                                                Some(val) => {
+                                                    out.extend_from_slice(
+                                                        format!("${}\r\n", val.len()).as_bytes(),
+                                                    );
+                                                    out.extend_from_slice(val);
+                                                    out.extend_from_slice(b"\r\n");
+                                                }
+                                                None => out.extend_from_slice(b"$-1\r\n"),
+                                            }
+                                        }
+                                        out
+                                    }
                                     "DEL" => {
                                         s.del_calls += 1;
                                         let removed = usize::from(s.kv.remove(&args[1]).is_some());
@@ -1959,6 +2171,15 @@ return 1"
                                                 b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
                                                     .to_vec()
                                             }
+                                        } else if args[1]
+                                            == DESTROY_PRINCIPAL_SESSION_SHA1.as_bytes()
+                                        {
+                                            if s.destroy_principal_session_cached {
+                                                exec_destroy_principal_session(&mut s, &args)
+                                            } else {
+                                                b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
+                                                    .to_vec()
+                                            }
                                         } else {
                                             panic!("unexpected EVALSHA digest");
                                         }
@@ -1978,6 +2199,11 @@ return 1"
                                         } else if args[1] == DESTROY_LUA.as_bytes() {
                                             s.destroy_cached = true;
                                             exec_destroy(&mut s, &args).to_vec()
+                                        } else if args[1]
+                                            == DESTROY_PRINCIPAL_SESSION_LUA.as_bytes()
+                                        {
+                                            s.destroy_principal_session_cached = true;
+                                            exec_destroy_principal_session(&mut s, &args)
                                         } else if args[1] == PRINCIPAL_SNAPSHOT_LUA.as_bytes() {
                                             exec_principal_snapshot(&mut s, &args)
                                         } else if args[1] == PRINCIPAL_DESTROY_LUA.as_bytes() {
@@ -2507,6 +2733,128 @@ return 1"
                     .zsets
                     .contains_key(b"saysion/principal:alice".as_slice())
             );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn list_principal_batches_mget_and_destroy_principal_session_blocks_idor()
+        -> crate::Result {
+            use crate::PrincipalSessionStore;
+
+            let mock = spawn_mock_redis().await?;
+            let store = RedisStore::from_url(&mock.url).await?;
+
+            // Insert 260 active sessions for `alice` (> SCAN_BATCH_SIZE = 256)
+            // so `list_principal` exercises multi-batch MGET and deterministic ID sorting.
+            let mut alice_ids = Vec::with_capacity(260);
+            let mut first_cookie = None;
+            for idx in 0..260_u32 {
+                let mut s = Session::new();
+                s.set_principal("alice");
+                s.insert("device_idx", idx)?;
+                if idx % 2 == 0 {
+                    s.expire_in(Duration::from_secs(300));
+                }
+                alice_ids.push(s.id());
+                let cookie = store.store_session(s).await?.unwrap();
+                if idx == 0 {
+                    first_cookie = Some(cookie);
+                }
+            }
+
+            // Add an expired record whose JSON expiry is already in the past
+            // (simulating sub-millisecond expiry before Redis PX eviction).
+            let mut sub_ms_expired = Session::new();
+            sub_ms_expired.set_principal("alice");
+            sub_ms_expired.insert("device_idx", 999_u32)?;
+            sub_ms_expired.expire_in(Duration::from_secs(60));
+            let expired_id = sub_ms_expired.id();
+            let _ = store.store_session(sub_ms_expired).await?.unwrap();
+            {
+                let past = jiff::Timestamp::now() - jiff::SignedDuration::from_millis(5);
+                let mut expired_wire = Session::new();
+                expired_wire.set_principal("alice");
+                expired_wire.set_expiry(past);
+                let patched_json = serde_json::to_string(&expired_wire)?.replace(
+                    &serde_json::to_string(&expired_wire.id())?,
+                    &serde_json::to_string(&expired_id)?,
+                );
+                mock.state.lock().unwrap().kv.insert(
+                    format!("saysion/{expired_id}").into_bytes(),
+                    patched_json.into_bytes(),
+                );
+            }
+
+            let mut bob = Session::new();
+            bob.set_principal("bob");
+            bob.insert("device", "bob-mac")?;
+            let bob_id = bob.id();
+            let bob_cookie = store.store_session(bob).await?.unwrap();
+
+            let mut anon = Session::new();
+            anon.insert("guest", true)?;
+            let anon_id = anon.id();
+            let anon_cookie = store.store_session(anon).await?.unwrap();
+
+            let listed = PrincipalSessionStore::list_principal(&store, "alice").await?;
+            assert_eq!(listed.len(), 260);
+            let mut sorted_expected = alice_ids.clone();
+            sorted_expected.sort();
+            assert_eq!(
+                listed.iter().map(|snap| snap.id()).collect::<Vec<_>>(),
+                sorted_expected
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                listed.iter().all(|snap| snap.principal() == Some("alice")
+                    && snap.get::<u32>("device_idx").is_some())
+            );
+
+            // 1. IDOR attempt: Alice cannot revoke Bob's session or an anonymous session.
+            assert!(
+                !PrincipalSessionStore::destroy_principal_session(&store, "alice", &bob_id).await?
+            );
+            assert!(
+                !PrincipalSessionStore::destroy_principal_session(&store, "alice", &anon_id)
+                    .await?
+            );
+            assert!(store.load_session(bob_cookie.clone()).await?.is_some());
+            assert!(store.load_session(anon_cookie.clone()).await?.is_some());
+            assert!(
+                mock.state.lock().unwrap().destroy_principal_session_cached,
+                "first call caches DESTROY_PRINCIPAL_SESSION_LUA after NOSCRIPT"
+            );
+
+            // 2. Already-expired own session returns Ok(false) and cleans up key + ZSET entry.
+            let eval_before = mock.state.lock().unwrap().eval_calls;
+            assert!(
+                !store
+                    .destroy_principal_session("alice", &expired_id)
+                    .await?
+            );
+            assert_eq!(
+                mock.state.lock().unwrap().eval_calls,
+                eval_before,
+                "subsequent calls use cached EVALSHA without EVAL"
+            );
+            assert!(
+                !mock
+                    .state
+                    .lock()
+                    .unwrap()
+                    .kv
+                    .contains_key(format!("saysion/{expired_id}").as_bytes())
+            );
+
+            // 3. Own active session returns Ok(true) once, then Ok(false).
+            let target_id = &alice_ids[0];
+            assert!(store.destroy_principal_session("alice", target_id).await?);
+            assert!(!store.destroy_principal_session("alice", target_id).await?);
+            assert!(store.load_session(first_cookie.unwrap()).await?.is_none());
+            assert_eq!(store.list_principal("alice").await?.len(), 259);
+            assert_eq!(store.list_principal("bob").await?.len(), 1);
             Ok(())
         }
     }

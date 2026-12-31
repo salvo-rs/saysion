@@ -237,6 +237,65 @@ struct LegacyBinaryWireSession {
     data: HashMap<String, RawJson>,
 }
 
+struct DecodedWireParts {
+    id: String,
+    expiry: Option<Timestamp>,
+    data: HashMap<String, RawJson>,
+    principal: Option<String>,
+}
+
+fn decode_owned_json_wire<E: serde::de::Error>(
+    wire: OwnedJsonWireSession,
+) -> Result<DecodedWireParts, E> {
+    let data = match wire.v {
+        Some(JSON_FORMAT_VERSION) => wire.data,
+        None => {
+            // Legacy v1 JSON stored every value as a JSON-encoded string
+            // (e.g. `"42"`, `"\"alice\""`). Decode one string layer so
+            // existing Redis/MongoDB/SQLx sessions migrate transparently.
+            let mut migrated = HashMap::with_capacity(wire.data.len());
+            for (key, raw) in wire.data {
+                let inner: String = serde_json::from_str(raw.as_str()).map_err(E::custom)?;
+                let value = RawJson::from_string(inner).map_err(E::custom)?;
+                migrated.insert(key, value);
+            }
+            migrated
+        }
+        Some(version) => {
+            return Err(E::custom(format!(
+                "unsupported session JSON format version {version}"
+            )));
+        }
+    };
+    Ok(DecodedWireParts {
+        id: wire.id,
+        expiry: wire.expiry,
+        data,
+        principal: wire.principal,
+    })
+}
+
+#[cfg(any(
+    test,
+    feature = "redis",
+    feature = "mongodb",
+    feature = "sqlx-postgres",
+    feature = "sqlx-sqlite",
+    feature = "sqlx-mysql"
+))]
+pub(crate) fn snapshot_from_json_str(
+    json: &str,
+) -> Result<crate::SessionSnapshot, serde_json::Error> {
+    let wire: OwnedJsonWireSession = serde_json::from_str(json)?;
+    let parts = decode_owned_json_wire(wire)?;
+    Ok(crate::SessionSnapshot::new(
+        parts.id,
+        parts.expiry,
+        parts.principal,
+        Arc::new(parts.data),
+    ))
+}
+
 /// One captured save's acknowledgement and cancellation bookkeeping.
 ///
 /// Data and this state share a lock. Once saves overlap, callback order cannot
@@ -403,36 +462,24 @@ impl Serialize for Session {
 
 impl<'de> Deserialize<'de> for Session {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (id, expiry, data, principal) = if deserializer.is_human_readable() {
+        let parts = if deserializer.is_human_readable() {
             let wire = OwnedJsonWireSession::deserialize(deserializer)?;
-            let data = match wire.v {
-                Some(JSON_FORMAT_VERSION) => wire.data,
-                None => {
-                    // Legacy v1 JSON stored every value as a JSON-encoded string
-                    // (e.g. `"42"`, `"\"alice\""`). Decode one string layer so
-                    // existing Redis/MongoDB/SQLx sessions migrate transparently.
-                    let mut migrated = HashMap::with_capacity(wire.data.len());
-                    for (key, raw) in wire.data {
-                        let inner: String =
-                            serde_json::from_str(raw.as_str()).map_err(serde::de::Error::custom)?;
-                        let value =
-                            RawJson::from_string(inner).map_err(serde::de::Error::custom)?;
-                        migrated.insert(key, value);
-                    }
-                    migrated
-                }
-                Some(version) => {
-                    return Err(serde::de::Error::custom(format!(
-                        "unsupported session JSON format version {version}"
-                    )));
-                }
-            };
-            (wire.id, wire.expiry, data, wire.principal)
+            decode_owned_json_wire(wire)?
         } else {
             let wire = OwnedBinaryWireSession::deserialize(deserializer)?;
-            (wire.id, wire.expiry, wire.data, wire.principal)
+            DecodedWireParts {
+                id: wire.id,
+                expiry: wire.expiry,
+                data: wire.data,
+                principal: wire.principal,
+            }
         };
-        Ok(Self::from_wire_parts(id, expiry, data, principal))
+        Ok(Self::from_wire_parts(
+            parts.id,
+            parts.expiry,
+            parts.data,
+            parts.principal,
+        ))
     }
 }
 
@@ -1040,6 +1087,44 @@ impl Session {
         let revision = SaveRevision::capture(shared, &mut data);
         self.record_captured_write(&id, &data);
         (snapshot, revision)
+    }
+
+    /// Capture a read-only [`crate::SessionSnapshot`] without advancing save
+    /// revisions or acquiring write locks.
+    pub(crate) fn read_only_snapshot(&self) -> crate::SessionSnapshot {
+        static EMPTY_VALUES: OnceLock<Arc<HashMap<String, RawJson>>> = OnceLock::new();
+        if let Some(shared) = self.shared.get() {
+            let data = shared
+                .data
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            return crate::SessionSnapshot::new(
+                data.current_id().to_owned(),
+                data.expiry,
+                data.principal.clone(),
+                Arc::clone(&data.values),
+            );
+        }
+        if let Some(id) = &self.unshared_id {
+            let empty = Arc::clone(EMPTY_VALUES.get_or_init(|| Arc::new(HashMap::new())));
+            return crate::SessionSnapshot::new(
+                id.clone(),
+                self.unshared_expiry,
+                self.unshared_principal.clone(),
+                empty,
+            );
+        }
+        let data = self
+            .shared()
+            .data
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::SessionSnapshot::new(
+            data.current_id().to_owned(),
+            data.expiry,
+            data.principal.clone(),
+            Arc::clone(&data.values),
+        )
     }
 
     /// Mark this session for destruction and return its persisted deletion ID.
