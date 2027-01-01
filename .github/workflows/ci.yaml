@@ -15,7 +15,11 @@ env:
 jobs:
   build_and_test:
     name: Test ${{ matrix.cargo_args || 'default' }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ matrix.os == 'macos-latest' &&
+          github.ref == 'refs/heads/main' &&
+          github.event_name == 'push' &&
+          vars.MACOS_ARM64_RUNNER || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
