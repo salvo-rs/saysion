@@ -191,9 +191,13 @@ async fn main() -> saysion::Result {
 The official `mongodb` driver maintains a connection pool internally,
 so a single `MongoDbStore` can be cloned and shared. Each document stores an
 immutable MongoDB `_id` (`ObjectId` for newly inserted documents) alongside a
-uniquely indexed `session_id` field holding the hashed session token. Calling
-`initialize()` backfills `session_id` onto any existing `saysion <= 0.8.0`
-string-`_id` documents, then creates the unique `session_id` index, a TTL index
+uniquely indexed `session_id` field holding the hashed session token.
+
+Stop all older instances before upgrading and run
+`initialize()` before serving requests. Older writers can remove `session_id`
+when replacing a document. Initialization backfills `session_id` on legacy
+string-`_id` documents (including saysion 0.8.1), then creates the
+unique `session_id` index, a TTL index
 on `expires_at` so MongoDB purges expired sessions automatically, and a sparse
 index on `principal`.
 
@@ -282,10 +286,12 @@ features.
 
 MySQL session tables must use InnoDB for transactional rotation and principal
 revocation coordination. Both PostgreSQL (`LOCK TABLE`) and MySQL/InnoDB
-(record-locked `READ COMMITTED` transactions) coordinate `destroy_principal`,
-`destroy_principal_except`, and `destroy_principal_session` with concurrent
-rotations so replacements cannot escape revocation or cause gap-lock deadlocks
-while ordinary reads remain unblocked. `migrate()`
+(record-locked `READ COMMITTED` transactions) coordinate `destroy_principal` and
+`destroy_principal_except` with concurrent rotations while ordinary
+reads remain available. Targeted revocation (`destroy_principal_session`)
+only matches the requested ID. If rotation commits first, revoking the old
+ID returns `false` and leaves the replacement intact. MySQL retries a deadlocked
+write up to eight times before returning the error. `migrate()`
 explicitly creates new InnoDB tables and rejects existing tables using another
 engine. Run it after upgrading; arrange any required engine conversion explicitly
 before use. The store never converts existing tables or data automatically.

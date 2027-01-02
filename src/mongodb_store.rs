@@ -88,7 +88,8 @@ fn principal_session_filter(
 /// internally, so a single [`Client`] (and therefore a single
 /// `MongoDbStore`) can be cloned cheaply and shared between tasks.
 ///
-/// Each stored document uses an immutable MongoDB `_id` (`ObjectId`) and a
+/// Call [`Self::initialize`] before serving requests. Each document uses an
+/// immutable MongoDB `_id` (`ObjectId` for new documents) and a
 /// uniquely indexed `session_id` field holding the hashed session token.
 /// Identity rotation (`Session::regenerate`) therefore mutates `session_id` in
 /// place with a single atomic document replacement (`replace_one`), avoiding
@@ -185,7 +186,8 @@ impl MongoDbStore {
         &self.collection
     }
 
-    /// Backfill any legacy `saysion <= 0.8.0` documents (`_id: "<session_id>"`
+    /// Stop legacy writers before upgrading. Backfill documents from saysion
+    /// through 0.8.1 (`_id: "<session_id>"`
     /// without `session_id`), then create a unique index on `session_id`, a TTL
     /// index on `expires_at`, and a sparse index on `principal`. Idempotent —
     /// safe to call on every startup.
@@ -264,7 +266,7 @@ impl MongoDbStore {
         Ok(snapshots)
     }
 
-    /// Atomically delete the session document `session_id == session_id` only
+    /// Atomically delete the document with the requested `session_id` only
     /// if it currently exists, is not expired, and is bound to `principal`.
     pub async fn destroy_principal_session(
         &self,

@@ -107,7 +107,6 @@ fn inspect_principal_session_for_delete(
     json: &str,
     expected_id: &str,
     expected_principal: &str,
-    now: Timestamp,
 ) -> crate::Result<bool> {
     let snapshot = crate::SessionSnapshot::from_json(json)?;
     if snapshot.id() != expected_id {
@@ -115,6 +114,8 @@ fn inspect_principal_session_for_delete(
             "stored session ID does not match record key",
         ));
     }
+    // The SQL cutoff only narrows candidates. A lock wait can outlast the session.
+    let now = Timestamp::now();
     Ok(snapshot.principal() == Some(expected_principal)
         && snapshot.expiry().is_none_or(|&expiry| expiry >= now))
 }
@@ -633,7 +634,7 @@ macro_rules! impl_sqlx_session_store {
         let Some((json,)) = row else {
             return Ok(false);
         };
-        if !inspect_principal_session_for_delete(&json, $session_id, $principal, now)? {
+        if !inspect_principal_session_for_delete(&json, $session_id, $principal)? {
             return Ok(false);
         }
         let deleted = sqlx::query(AssertSqlSafe($self.sql.delete_principal_session.as_str()))
@@ -664,7 +665,7 @@ macro_rules! impl_sqlx_session_store {
         let Some((json,)) = row else {
             return Ok(false);
         };
-        if !inspect_principal_session_for_delete(&json, $session_id, $principal, now)? {
+        if !inspect_principal_session_for_delete(&json, $session_id, $principal)? {
             return Ok(false);
         }
         let deleted = sqlx::query(AssertSqlSafe($self.sql.delete_principal_session.as_str()))
@@ -1766,7 +1767,7 @@ mod mysql {
                 tx.rollback().await?;
                 return Ok(Ok(false));
             };
-            match inspect_principal_session_for_delete(&json, session_id, principal, now) {
+            match inspect_principal_session_for_delete(&json, session_id, principal) {
                 Ok(true) => {}
                 Ok(false) => {
                     tx.rollback().await?;

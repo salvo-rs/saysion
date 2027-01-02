@@ -14,13 +14,14 @@ discarding the stale session, not by recreating its authentication data.
 MemoryStore performs replacement under one write lock. SQL stores use a
 transaction, preserving the original record if insertion of the replacement
 fails; PostgreSQL (`LOCK TABLE`) and MySQL/InnoDB (`READ COMMITTED` record-lock
-coordination) also serialize principal revocations with concurrent rotations so
-replacements cannot escape revocation or deadlock. Redis uses a two-key Lua
+coordination) coordinate bulk principal revocations with concurrent rotations.
+A targeted revocation only matches the requested ID. MySQL retries writes
+up to eight times on deadlock. Redis uses a two-key Lua
 script: deployments need EVAL permission, and both keys must occupy the same
 hash slot if a cluster-aware client is added in the future. The current
 ConnectionManager client targets standalone Redis.
 
-MongoDB decouples the immutable physical `_id` (`ObjectId`) from the uniquely
+MongoDB decouples the immutable physical `_id` from the uniquely
 indexed `session_id` field, rotating a session's identity with a single atomic
 `replace_one` write on `session_id`. This works on standalone servers as well as
 replica sets without multi-document transactions, never exposes a two-document

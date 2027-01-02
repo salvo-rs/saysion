@@ -564,6 +564,47 @@ async fn wait_for_mysql_innodb_lock(pool: &sqlx::MySqlPool, conn_id: u64) {
     .expect("MySQL connection must reach InnoDB row lock wait");
 }
 
+#[tokio::test]
+#[ignore]
+async fn mysql_targeted_revocation_rechecks_expiry_after_lock_wait() {
+    let store = fresh_store().await;
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&url())
+        .await
+        .unwrap();
+    let cid: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let revoker = SqlxMySqlStore::new(pool.clone()).with_table(AssertSqlSafe(store.table.as_str()));
+    let mut alice = Session::new();
+    alice.set_principal("alice");
+    alice.expire_in(Duration::from_secs(2));
+    let id = alice.id();
+    store.store_session(alice).await.unwrap();
+
+    let mut tx = store.pool.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "SELECT id FROM {} WHERE id = ? FOR UPDATE",
+        store.table
+    )))
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let release = async {
+        wait_for_mysql_innodb_lock(&store.pool, cid).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tx.commit().await.unwrap();
+    };
+    let (deleted, ()) = tokio::join!(revoker.destroy_principal_session("alice", &id), release);
+    assert!(!deleted.unwrap());
+    assert_eq!(store.count().await.unwrap(), 1);
+    pool.close().await;
+    store.finish().await;
+}
+
 async fn install_mysql_gate_trigger(
     pool: &sqlx::MySqlPool,
     table: &str,
