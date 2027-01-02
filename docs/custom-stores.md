@@ -54,7 +54,7 @@ cancellation. First-insert authority is consumed when preparation starts and is
 never refunded, because the write may already have committed. Load actual state
 through its cookie, or authenticate again and create a new Session when the
 outcome is uncertain. Document availability and revocation tradeoffs if atomic
-rotation is unavailable, as for standalone MongoDB.
+rotation is unavailable on your backend.
 
 A creation or rotation guard dropped without confirmation makes that lineage's
 write outcome uncertain. Even cancellation before dispatch is treated

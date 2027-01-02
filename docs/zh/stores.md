@@ -140,7 +140,7 @@ async fn main() -> saysion::Result {
         .await?
         .with_collection("sessions");
 
-    // 创建 TTL 索引,幂等操作,可以在每次启动时调用。
+    // 创建 session_id 唯一索引、TTL 索引与 principal 稀疏索引，幂等操作，可在每次启动时调用。
     store.initialize().await?;
 
     let mut session = Session::new();
@@ -154,15 +154,21 @@ async fn main() -> saysion::Result {
 ```
 
 官方 `mongodb` 驱动内部维护连接池,因此 `MongoDbStore` 可以直接克隆
-共享。调用 `initialize()` 会在 `expires_at` 字段上创建 TTL 索引,
-MongoDB 会自动清理过期会话。
+共享。每条文档保留不可变的物理 `_id`（新建文档使用 `ObjectId`），并在唯一索引字段
+`session_id` 中保存会话令牌哈希。升级前请停止所有旧版实例，避免旧版写入时覆盖掉
+`session_id` 字段。开始处理请求前请调用 `initialize()`，为使用字符串 `_id` 的旧版
+文档（包括 saysion 0.8.1）幂等回填 `session_id`，随后创建
+`session_id` 唯一索引、`expires_at` TTL 索引（供 MongoDB 自动清理过期会话）以及
+`principal` 稀疏索引。
 
 会话查找始终读取主节点，覆盖共享 Client 的读偏好，避免从延迟副本重新加载
 已撤销的会话。其他客户端设置继续生效；read concern 和 write concern 仍决定
 可见性和故障切换持久性，应按注销和故障切换要求选择。
 
-轮换会话 ID 时，存储会先插入新记录，再删除原记录。轮换失败后，旧 Cookie
-可能仍然有效。恢复步骤见[会话生命周期指南](../session-lifecycle.md)。
+轮换会话 ID 时，存储通过单次原子的 `replace_one` 原地切换同一文档的
+`session_id`，即使在单节点部署下也无需多文档事务，不会出现新旧两份文档并存的
+窗口。若轮换在提交前失败，旧 Cookie 保持有效；若提交响应因网络中断而结果未知，
+已提交状态中也至多只有一个身份可用。恢复步骤见[会话生命周期指南](../session-lifecycle.md)。
 
 ## SQLx (PostgreSQL / SQLite / MySQL)
 
@@ -232,7 +238,12 @@ let store = saysion::SqlxMySqlStore::from_url("mysql://root:root@127.0.0.1/myapp
 过期时间存为 unix 秒整数,使三种数据库的查询完全一致,也避免了
 为 sqlx 启用额外的时间类型转换 feature。
 
-MySQL 会话表必须使用 InnoDB，才能保证轮换操作的事务回滚。
+MySQL 会话表必须使用 InnoDB，才能保证轮换操作的事务回滚以及主体吊销与并发轮换的
+一致性协调。PostgreSQL（`LOCK TABLE`）和 MySQL/InnoDB（基于 `READ COMMITTED`
+记录锁与快照复核）都会将 `destroy_principal`、`destroy_principal_except`
+与并发轮换协调，同时不阻塞常规读取。`destroy_principal_session` 只匹配指定 ID。
+若轮换先提交，吊销旧 ID 会返回 `false`，新会话仍然有效。MySQL 遇到死锁时
+最多重试写入八次，之后仍失败则返回错误。
 `migrate()` 显式创建 InnoDB 新表，并拒绝其他引擎的已有表。
 升级后应重新运行检查，在使用前明确安排所需的引擎转换；
 存储不会自动转换已有表或数据。

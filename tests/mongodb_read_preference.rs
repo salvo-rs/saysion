@@ -129,7 +129,8 @@ async fn secondary_client_preference_cannot_reload_a_revoked_session() {
     session.insert("user_id", 42).unwrap();
     let expected_id = session.id();
     let record = doc! {
-        "_id": &expected_id,
+        "_id": bson::oid::ObjectId::new(),
+        "session_id": &expected_id,
         "expires_at": bson::Bson::Null,
         "principal": "alice",
         "session": serde_json::to_string(&session).unwrap(),

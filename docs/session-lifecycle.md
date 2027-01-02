@@ -13,22 +13,26 @@ discarding the stale session, not by recreating its authentication data.
 
 MemoryStore performs replacement under one write lock. SQL stores use a
 transaction, preserving the original record if insertion of the replacement
-fails. Redis uses a two-key Lua script: deployments need EVAL permission, and
-both keys must occupy the same hash slot if a cluster-aware client is added in
-the future. The current ConnectionManager client targets standalone Redis.
+fails; PostgreSQL (`LOCK TABLE`) and MySQL/InnoDB (`READ COMMITTED` record-lock
+coordination) coordinate bulk principal revocations with concurrent rotations.
+A targeted revocation only matches the requested ID. MySQL retries writes
+up to eight times on deadlock. Redis uses a two-key Lua
+script: deployments need EVAL permission, and both keys must occupy the same
+hash slot if a cluster-aware client is added in the future. The current
+ConnectionManager client targets standalone Redis.
 
-MongoDB rotation uses two writes so it also works on standalone servers.
-The store inserts the replacement first, then deletes the original. Both
-records can exist between writes. If MongoDB rejects the insert, the store
-does not attempt to delete the original, so its cookie may still be valid.
-If deleting the original fails or finds no record, the store tries to remove
-the replacement and returns the original error or `SessionConflict`. A failed
-cleanup emits a warning and may leave the replacement behind.
+MongoDB decouples the immutable physical `_id` from the uniquely
+indexed `session_id` field, rotating a session's identity with a single atomic
+`replace_one` write on `session_id`. This works on standalone servers as well as
+replica sets without multi-document transactions, never exposes a two-document
+window, and preserves the original record untouched if a collision or missing
+source rejects the replacement.
 
-Cancellation or an ambiguous network error can leave either write unconfirmed.
-Do not treat a failed rotation as confirmation of logout. Discard the failed
-session, check the backend for both identities and revoke any remaining records
-when logout is required. If you cannot establish the result, require fresh
+Cancellation or an ambiguous network error can still leave a rotation's commit
+outcome unknown to the caller, though at most one identity (either the original
+before commit or the replacement after commit) is ever valid in storage. Do not
+treat a failed rotation as confirmation of logout. Discard the failed session,
+check or revoke backend state when logout is required, or require fresh
 authentication and apply the application's account-level revocation policy.
 
 These guarantees concern a particular persisted ID. Revoking every descendant
